@@ -54,6 +54,8 @@ type Config struct {
 	// BrowserKeys turns on the browser shortcuts for the sessions of a tab (Ctrl+T, Ctrl+W,
 	// Ctrl+Tab…); nil means on.
 	BrowserKeys *bool `json:"browser_keys,omitempty"`
+	// AppMeter shows the app's CPU / memory / disk meter in the top right corner; nil means on.
+	AppMeter *bool `json:"app_meter,omitempty"`
 }
 
 func (c Config) browserKeys() bool { return c.BrowserKeys == nil || *c.BrowserKeys }

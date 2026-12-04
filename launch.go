@@ -68,15 +68,9 @@ func (l *Launcher) claudeArgv(s *Slot, resuming bool) ([]string, string) {
 		return l.codexArgv(s, alias, resuming)
 	}
 	s.ClaudeAlias = alias.Name
-	var others []string
-	for _, a := range l.Cfg.claudeAliases() {
-		if d := a.configDir(); d != alias.configDir() {
-			others = append(others, d)
-		}
-	}
 	path, inOwnDir := "", false
 	if resuming {
-		path, inOwnDir = findTranscript(s.SessionID, alias.configDir(), others)
+		path, inOwnDir = l.Cfg.claudeTranscript(s.SessionID, alias)
 	}
 	fresh := path == ""
 	if s.SessionID == "" {
@@ -107,6 +101,8 @@ func (l *Launcher) claudeArgv(s *Slot, resuming bool) ([]string, string) {
 
 	if s.InitialMessage != "" {
 		rest = append(rest, "--", s.InitialMessage)
+	} else if fresh && s.Transfer != nil {
+		rest = append(rest, "--", s.Transfer.Message)
 	}
 	var argv []string
 	if alias.ViaShell {
@@ -229,7 +225,7 @@ func (l *Launcher) unsetOtherAliasVars(alias ClaudeAlias, argv []string) []strin
 		own[k] = true
 	}
 	var unset []string
-	seen := map[string]bool{}
+	seen := map[string]bool{"CW_WS": true, "CW_SLOT": true, "CW_BIN": true}
 	for _, a := range l.Cfg.claudeAliases() {
 		for _, kv := range a.Env {
 			k, _, _ := strings.Cut(kv, "=")

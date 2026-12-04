@@ -243,6 +243,8 @@ func run(args []string) error {
 		return cmdTitle(rest)
 	case "_hook":
 		return cmdHook()
+	case "_codex-background":
+		return cmdCodexBackground(rest)
 	case "_wait":
 		return cmdWait(rest)
 	case "_autosave":
@@ -302,6 +304,7 @@ func startWorkspace(ws, dir string, here bool, seed *Tab, title string) error {
 	if t.Running() {
 		_, _ = t.Run("source-file", tmuxConfFile(ws)) // pick up a rebuilt binary or new styles
 		migrateLegacyOptions(t)
+		t.keepAgentPanes()
 		if rows, err := t.Lines("list-sessions", "-F", "#{session_name}"+sep+"#{@cw_title}"+sep+"#{@cw_dir}"); err == nil {
 			for _, r := range rows {
 				_ = t.setTabOptions(r[0], Tab{Title: r[1], Dir: r[2]})
@@ -405,16 +408,12 @@ func cmdSave(ws string, quiet bool) error {
 	if appMode(t) {
 		return appSave(ws)
 	}
-	w, err := t.capture()
+	w, err := saveRunningWorkspace(t, false)
 	if err != nil {
 		return err
 	}
 	if len(w.Tabs) == 0 {
 		return nil // never overwrite a good state with an empty one
-	}
-	w.SavedAt = time.Now()
-	if err := saveWorkspace(w); err != nil {
-		return err
 	}
 	if !quiet && os.Getenv("CW_WS") == "" {
 		fmt.Printf("guardado %s (%d pestañas)\n", workspaceFile(ws), len(w.Tabs))
@@ -443,9 +442,11 @@ func cmdStop(ws string) error {
 
 func cmdAutosave(ws string) error {
 	_ = tryUpdateNotificationIndicators()
+	t := Tmux{WS: ws}
+	t.keepAgentPanes()
 	quotaTick()
 	stopLegacySkynet()
-	syncCoordinators(Tmux{WS: ws})
+	syncCoordinators(t)
 	settleWaiting(ws)
 	cfg, _ := loadConfig()
 	if st, err := os.Stat(workspaceFile(ws)); err == nil &&

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -25,10 +26,11 @@ type Workspace struct {
 	Name string `json:"name"`
 	// Title is the name the user sees; Name stays the workspace's id (tmux socket, file name),
 	// because a running tmux server cannot be renamed.
-	Title     string    `json:"title,omitempty"`
-	SavedAt   time.Time `json:"saved_at"`
-	ActiveTab int       `json:"active_tab"`
-	Tabs      []Tab     `json:"tabs"`
+	Title     string                `json:"title,omitempty"`
+	SavedAt   time.Time             `json:"saved_at"`
+	ActiveTab int                   `json:"active_tab"`
+	Tabs      []Tab                 `json:"tabs"`
+	History   []sessionHistoryEntry `json:"session_history,omitempty"`
 	// Dir is the workspace's default folder: where new tabs start.
 	Dir string `json:"dir,omitempty"`
 }
@@ -52,12 +54,14 @@ type Tab struct {
 type Slot struct {
 	// InitialMessage is consumed by the launch command, never replayed on restore.
 	InitialMessage string `json:"-"`
-	ID             string `json:"id"`
-	Kind           string `json:"kind"`
-	Alias          string `json:"alias"`
-	Cwd            string `json:"cwd"`
-	SessionID      string `json:"session_id,omitempty"`
-	Status         string `json:"status,omitempty"`
+	// Transfer lets us retry a handoff if the destination exits before it can resume.
+	Transfer  *agentTransfer `json:"transfer,omitempty"`
+	ID        string         `json:"id"`
+	Kind      string         `json:"kind"`
+	Alias     string         `json:"alias"`
+	Cwd       string         `json:"cwd"`
+	SessionID string         `json:"session_id,omitempty"`
+	Status    string         `json:"status,omitempty"`
 	// Args are this session's own extra claude arguments, added after the global claude_args.
 	Args []string `json:"args,omitempty"`
 	// ClaudeAlias is the configured claude alias (env + args) the session runs with.
@@ -71,12 +75,44 @@ type Slot struct {
 	Parent string `json:"parent,omitempty"`
 }
 
+type agentTransfer struct {
+	Agent     string   `json:"agent"`
+	SessionID string   `json:"session_id"`
+	Args      []string `json:"args,omitempty"`
+	Message   string   `json:"message"`
+}
+
+func (h *agentTransfer) paneOption() string {
+	if h == nil {
+		return ""
+	}
+	data, _ := json.Marshal(h)
+	return base64.RawStdEncoding.EncodeToString(data)
+}
+
+func transferFromOption(value string) *agentTransfer {
+	if value == "" {
+		return nil
+	}
+	data, err := base64.RawStdEncoding.DecodeString(value)
+	if err != nil {
+		return nil
+	}
+	var transfer *agentTransfer
+	_ = json.Unmarshal(data, &transfer)
+	return transfer
+}
+
 func (s Slot) wasWorking() bool {
 	return s.Kind == kindClaude && (s.Status == statusBusy || s.Status == statusWaiting)
 }
 
 func loadWorkspace(ws string) (*Workspace, error) {
-	data, err := os.ReadFile(workspaceFile(ws))
+	return readWorkspace(workspaceFile(ws))
+}
+
+func readWorkspace(path string) (*Workspace, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -99,6 +135,34 @@ func saveWorkspace(w *Workspace) error {
 		_ = writeFileAtomic(path+".bak", prev)
 	}
 	return writeFileAtomic(path, data)
+}
+
+// Capture and write under the same lock. Hooks, app actions and autosave can run
+// in different processes, and an older snapshot must never overwrite a newer one.
+func saveRunningWorkspace(t Tmux, app bool) (*Workspace, error) {
+	lock, err := usageLock("workspace-save-"+t.WS+".lock", false)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+	w, err := captureWorkspace(t, app)
+	if err != nil {
+		return nil, err
+	}
+	if len(w.Tabs) == 0 {
+		return w, nil
+	}
+	w.SavedAt = time.Now()
+	cfg, _ := loadConfig()
+	w.History = sessionHistory(w, cfg)
+	return w, saveWorkspace(w)
+}
+
+func captureWorkspace(t Tmux, app bool) (*Workspace, error) {
+	if app {
+		return appCapture(t)
+	}
+	return t.capture()
 }
 
 func sameIgnoringSavedAt(a, b []byte) bool {
@@ -141,6 +205,17 @@ func findTranscript(sessionID, preferDir string, otherDirs []string) (path strin
 		}
 	}
 	return "", false
+}
+
+func (c Config) claudeTranscript(id string, alias ClaudeAlias) (string, bool) {
+	dir := alias.configDir()
+	var others []string
+	for _, a := range c.claudeAliases() {
+		if !a.isCodex() && a.configDir() != dir {
+			others = append(others, a.configDir())
+		}
+	}
+	return findTranscript(id, dir, others)
 }
 
 // displayTitle is the name shown for a workspace: its title, or its id when it has none.

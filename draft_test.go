@@ -69,6 +69,29 @@ func TestParseDraftBoxCodex(t *testing.T) {
 	}
 }
 
+func TestSendReportsCodexHookReview(t *testing.T) {
+	isolateNotifications(t)
+	mux, pane := notificationFixture(t, "hook-review-"+shortID(), newUUID())
+	if _, err := mux.Run("respawn-pane", "-k", "-t", pane, "sh", "-c",
+		`printf '%s\n' 'Hooks need review' '› 1. Review hooks' '  2. Trust all and continue'; exec cat`); err != nil {
+		t.Fatal(err)
+	}
+	s := &mcpSession{Name: "Codex", Kind: kindClaude, Alias: "codex", Workspace: mux.WS, pane: pane}
+	waitScreen(t, s, "Hooks need review")
+	if err := sendToSession(s, "mensaje de prueba"); err == nil || !strings.Contains(err.Error(), "Review hooks") {
+		t.Fatalf("expected the hook review error, got %v", err)
+	}
+	if q, err := pendingQuestion(s); err != nil || q["revision_hooks"] != true {
+		t.Fatalf("expected a hook review question, got %v, %v", q, err)
+	}
+	if _, err := answerQuestion(s, 2, "", true); err == nil || !strings.Contains(err.Error(), "Review hooks") {
+		t.Fatalf("expected instructions to review hooks in Codex, got %v", err)
+	}
+	if screen, _ := screenOf(s, 0); strings.Contains(screen, "mensaje de prueba") {
+		t.Fatal("sent a message to the hook review menu")
+	}
+}
+
 // TestSendKeepsDraftLive drives real Claude Code and Codex sessions: it spends a tiny turn on
 // each, so it runs only with CW_LIVE_DRAFT=1.
 func TestSendKeepsDraftLive(t *testing.T) {

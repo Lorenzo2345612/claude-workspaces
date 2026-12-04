@@ -14,10 +14,13 @@ Usa siempre `"$CW_BIN"`; no uses SendMessage ni otra mensajería del agente para
 
 ```sh
 "$CW_BIN" tool sesion --accion nueva --tipo claude --nombre bug-110   # sin --pestana: la tuya
+"$CW_BIN" tool sesion --accion nueva --tipo codex --nombre revision
 ```
 
 Crea una pestaña nueva solo si el usuario lo pide. Puedes enviarle el mensaje enseguida:
 cw espera a que la sesión nueva esté lista antes de escribirle.
+Si Codex se detiene en **Hooks need review**, pide al usuario que elija **Review hooks**
+en la sesión de Codex. Después puedes volver a enviarle el mensaje.
 
 ## Enviar
 

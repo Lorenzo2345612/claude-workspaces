@@ -162,6 +162,8 @@ func cmdUI(args []string) error {
 		err = uiClaudeAliases()
 	case "resumeid":
 		err = uiResumeByID(args[1])
+	case "session-history":
+		err = uiSessionHistory(args[1])
 	case "combine":
 		err = uiCombine(args[1])
 	case "ctx":
@@ -369,7 +371,7 @@ func askText(heading, label, value, hint string) (string, bool) {
 	return strings.TrimSpace(string(f.values[0])), true
 }
 
-// hookInput is the subset of Claude Code's hook payload cw uses.
+// hookInput is the subset of Claude Code and Codex hook payloads cw uses.
 type hookInput struct {
 	SessionID     string `json:"session_id"`
 	HookEventName string `json:"hook_event_name"`
@@ -389,7 +391,7 @@ type hookInput struct {
 	} `json:"background_tasks"`
 }
 
-// cmdHook records a Claude session's current ID and activity on its tmux window.
+// cmdHook records an agent session's current ID and activity on its tmux pane.
 // It must print nothing: SessionStart and UserPromptSubmit stdout would reach Claude's context.
 func cmdHook() error {
 	ws, pane := os.Getenv("CW_WS"), os.Getenv("TMUX_PANE")
@@ -436,7 +438,8 @@ func cmdHook() error {
 	if status == "" {
 		return nil
 	}
-	if in.HookEventName == "Stop" && len(in.BackgroundTasks) > 0 {
+	turnEnded := in.HookEventName == "Stop" && len(in.BackgroundTasks) == 0
+	if in.HookEventName == "Stop" && !turnEnded {
 		status = statusBusy
 	}
 	lock, err := soundHookLock(ws, pane)
@@ -445,43 +448,77 @@ func cmdHook() error {
 	}
 	defer lock.Close()
 	t := Tmux{WS: ws}
-	previous, err := t.Run("display", "-p", "-t", pane, "#{@cw_status}")
-	if err != nil {
+	rows, err := t.Lines("display", "-p", "-t", pane, strings.Join([]string{
+		"#{@cw_status}", "#{@cw_claude_alias}", "#{pane_pid}", "#{pane_dead}", "#{@cw_codex_watch}", "#{@cw_sid}", "#{@cw_transfer}",
+	}, sep))
+	if err != nil || len(rows) != 1 || len(rows[0]) != 7 || rows[0][3] == "1" {
 		return nil
 	}
+	previous, alias, pid, watch := rows[0][0], rows[0][1], rows[0][2], rows[0][4]
+	transfer := transferFromOption(rows[0][6])
+	if transfer != nil && in.SessionID == transfer.SessionID {
+		return nil // the replaced process can still have a hook in flight
+	}
+	idChanged := in.SessionID != "" && in.SessionID != rows[0][5]
+	finishedTransfer := transfer != nil && turnEnded && strings.TrimSpace(in.LastAssistantMessage) != ""
+	resetWatch := watch != "" && (in.HookEventName == "SessionStart" ||
+		in.HookEventName == "UserPromptSubmit" || in.HookEventName == "Stop" || in.HookEventName == "StopFailure")
+	if resetWatch {
+		watch = ""
+	}
+	if turnEnded && in.SessionID != "" {
+		cfg, _ := loadConfig()
+		if cfg.claudeAlias(alias).isCodex() && codexBackgroundRunning(t, pane, pid, in.SessionID) {
+			token := newUUID()
+			if startCodexBackgroundWatch(t, pane, pid, in.SessionID, token) {
+				watch, resetWatch, status = token, true, statusBusy
+			}
+		}
+	}
 	args := []string{"set", "-p", "-t", pane, "@cw_status", status}
-	if in.SessionID != "" {
+	if resetWatch {
+		args = append(args, ";", "set", "-p", "-t", pane, "@cw_codex_watch", watch)
+	}
+	if idChanged {
 		args = append(args, ";", "set", "-p", "-t", pane, "@cw_sid", in.SessionID)
 	}
+	if finishedTransfer {
+		args = append(args, ";", "set", "-p", "-t", pane, "@cw_transfer", "")
+	}
 	if in.HookEventName == "SessionStart" && in.SessionID != "" {
-		if alias, err := t.Run("display", "-p", "-t", pane, "#{@cw_claude_alias}"); err == nil {
-			cfg, _ := loadConfig()
-			if !cfg.claudeAlias(alias).isCodex() {
-				recordUsageOwner(in.SessionID, cfg.claudeAlias(alias).Name)
-			}
+		cfg, _ := loadConfig()
+		if agent := cfg.claudeAlias(alias); !agent.isCodex() {
+			recordUsageOwner(in.SessionID, agent.Name)
 		}
 	}
 	if _, err := t.Run(args...); err != nil {
 		return nil
 	}
-	_ = recordHookNotification(t, pane, previous, in.HookEventName, status)
-	if in.HookEventName == "Stop" && status == statusIdle {
+	if idChanged || finishedTransfer {
+		saveNow(ws)
+	}
+	if turnEnded {
 		routeRepliesOnStop(t, pane, in)
 	}
+	afterHookStatus(t, pane, previous, in.HookEventName, status, data)
+	return nil
+}
+
+func afterHookStatus(t Tmux, pane, previous, event, status string, data []byte) {
+	_ = recordHookNotification(t, pane, previous, event, status)
 	if status == statusWaiting {
 		notifyParentOnWait(t, pane, data)
 	} else if previous == statusWaiting {
 		clearAskedOnResume(t, pane)
 	}
 	if cfg, err := loadConfig(); err == nil {
-		if id := soundForHook(cfg, previous, in.HookEventName, status); id != "" {
+		if id := soundForHook(cfg, previous, event, status); id != "" {
 			_ = playNotification(id, cfg.SoundVolume)
 		}
 	}
 	if session, err := t.Run("display", "-p", "-t", pane, "#{session_name}"); err == nil {
 		refreshTabLabel(t, session)
 	}
-	return nil
 }
 
 // cmdWait is the lazy-start placeholder: it waits for Enter, then becomes the Claude process.
@@ -526,23 +563,29 @@ func respawnSlot(ws, pane string, sendContinue bool) error {
 // placeholder that waits for Enter (no Claude process until then).
 func respawnSlotMode(ws, pane string, sendContinue, suspend bool) error {
 	t := Tmux{WS: ws}
+	lock, err := soundHookLock(ws, pane)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	out, err := t.Run("display", "-p", "-t", pane, strings.Join([]string{
-		"#{@cw_slot}", "#{@cw_kind}", "#{@cw_alias}", "#{@cw_cwd}", "#{@cw_sid}", "#{@cw_args}", "#{@cw_claude_alias}"}, sep))
+		"#{@cw_slot}", "#{@cw_kind}", "#{@cw_alias}", "#{@cw_cwd}", "#{@cw_sid}", "#{@cw_args}", "#{@cw_claude_alias}",
+		"#{@cw_status}", "#{@cw_parent}", "#{@cw_transfer}"}, sep))
 	if err != nil {
 		return err
 	}
 	f := strings.Split(out, sep)
-	if len(f) != 7 {
+	if len(f) != 10 {
 		return errors.New("panel sin datos de cw")
 	}
 	// The continue message goes only to a session that was working (or waiting for a permission)
 	// when it is restarted, as on a workspace restore; an idle one just reopens.
 	status := statusIdle
-	if cur, _ := t.Run("display", "-p", "-t", pane, "#{@cw_status}"); sendContinue && (cur == statusBusy || cur == statusWaiting) {
+	if sendContinue && (f[7] == statusBusy || f[7] == statusWaiting) {
 		status = statusBusy // makes claudeArgv append the continue message
 	}
 	s := Slot{ID: f[0], Kind: f[1], Alias: f[2], Cwd: f[3], SessionID: f[4], Status: status,
-		Args: argsFromOption(f[5]), ClaudeAlias: f[6], Suspended: suspend}
+		Args: argsFromOption(f[5]), ClaudeAlias: f[6], Suspended: suspend, Parent: f[8], Transfer: transferFromOption(f[9])}
 	if !isDir(s.Cwd) {
 		s.Cwd = homeDir()
 	}
@@ -555,26 +598,17 @@ func respawnSlotMode(ws, pane string, sendContinue, suspend bool) error {
 	if err != nil {
 		return err
 	}
-	var argv, env []string
-	display := ""
-	switch s.Kind {
-	case kindClaude:
-		argv, display = l.claudeArgv(&s, true)
-		env = cfg.claudeAlias(s.ClaudeAlias).launchEnv()
-	case kindHome:
-		argv = []string{l.Bin, "_home", ws}
+	source := s
+	source.Status = f[7]
+	w := l.slotSpec("", false, &s, true)
+	if s.Kind == kindHome {
+		w.argv = []string{l.Bin, "_home", ws}
 	}
-	cmd := append([]string{"respawn-pane", "-k", "-t", pane, "-c", s.Cwd}, cwPaneEnv(ws, s.ID)...)
-	for _, kv := range env {
-		cmd = append(cmd, "-e", kv)
-	}
-	cmd = append(cmd, argv...)
-	if _, err := t.Run(cmd...); err != nil {
+	if err := t.respawnPane(pane, w); err != nil {
+		_ = t.setSlotOptions(pane, windowSpec{slot: source, name: source.Alias, display: source.Status})
 		return err
 	}
-	_, err = t.Run("set", "-p", "-t", pane, "@cw_sid", s.SessionID, ";", "set", "-p", "-t", pane, "@cw_status", display,
-		";", "set", "-p", "-t", pane, "@cw_claude_alias", s.ClaudeAlias, ";", "set", "-p", "-t", pane, "@cw_suspended", boolOpt(suspend))
-	return err
+	return nil
 }
 
 // uiHelp shows the shortcuts and the meaning of each status, and closes on any key.

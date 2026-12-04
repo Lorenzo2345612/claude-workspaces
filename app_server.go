@@ -576,6 +576,7 @@ func (s *appServer) autosaveLoop() {
 			if !appMode(t) {
 				continue
 			}
+			t.keepAgentPanes()
 			syncCoordinators(t)
 			settleWaiting(ws)
 			if st, err := os.Stat(workspaceFile(ws)); err == nil && time.Since(st.ModTime()) < time.Duration(cfg.AutosaveSeconds)*time.Second {

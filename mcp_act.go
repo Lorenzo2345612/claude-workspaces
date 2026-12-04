@@ -72,6 +72,9 @@ func answerQuestion(s *mcpSession, n int, text string, confirmed bool) (string, 
 	if trust, _ := q["confianza"].(bool); trust {
 		return answerTrust(s, n, confirmed)
 	}
+	if review, _ := q["revision_hooks"].(bool); review {
+		return "", fmt.Errorf("revisa los hooks desde el panel de Codex de %s con «Review hooks»", s.Name)
+	}
 	if _, waiting := q["aviso"]; waiting {
 		return "", fmt.Errorf("%s no está esperando una respuesta ahora", s.Name)
 	}

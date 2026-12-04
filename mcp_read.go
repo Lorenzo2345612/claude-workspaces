@@ -252,6 +252,11 @@ func pendingQuestion(s *mcpSession) (map[string]any, error) {
 	if isTrustDialog(text) {
 		return trustQuestion(s, strings.Join(rows, "\n")), nil
 	}
+	if isCodexHookReview(text) && isCodexSession(s) {
+		return map[string]any{"sesion": s.Name, "id": s.ID, "estado": "pregunta", "revision_hooks": true,
+			"pregunta": "Codex pide revisar los hooks. Abre esa sesión y elige «Review hooks».",
+			"pantalla": strings.Join(rows, "\n")}, nil
+	}
 	var opts []map[string]any
 	selected := 0
 	for _, r := range rows {

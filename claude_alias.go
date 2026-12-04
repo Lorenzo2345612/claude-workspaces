@@ -59,7 +59,7 @@ func (a ClaudeAlias) resolve() ClaudeAlias {
 	}
 	if s, ok := shellAliasCache[a.Name]; ok {
 		// Keep its definition (env, args) to know its config dir and to describe it.
-		s.FromShell, s.ViaShell = true, a.ViaShell
+		s.FromShell, s.ViaShell = true, a.ViaShell && !s.isCodex()
 		return s
 	}
 	if a.Name == "claude-codex" {

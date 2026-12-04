@@ -32,6 +32,14 @@ func TestNativeCodexLaunchAndRestore(t *testing.T) {
 	if !strings.Contains(strings.Join(argv, " "), "hooks.SessionStart=") {
 		t.Fatal("missing tracking hook", argv)
 	}
+	other := s
+	other.ID = "another-slot"
+	otherLauncher := l
+	otherLauncher.WS = "another-workspace"
+	otherArgv, _ := otherLauncher.claudeArgv(&other, false)
+	if !slices.Equal(argv, otherArgv) {
+		t.Fatal("Codex hook definitions changed with the pane or workspace", argv, otherArgv)
+	}
 	s.SessionID, s.Status = "codex-conversation", statusBusy
 	argv, display := l.claudeArgv(&s, true)
 	if !slices.Contains(argv, "resume") || !slices.Contains(argv, s.SessionID) || argv[len(argv)-1] != cfg.ContinueMessage || display != statusBusy {
@@ -80,6 +88,10 @@ func TestHandoffUsesTargetSkillAndSourceID(t *testing.T) {
 		}
 		if restored.InitialMessage != "" {
 			t.Fatal("handoff would replay on workspace restore")
+		}
+		argv, _ = l.claudeArgv(&restored, true)
+		if argv[len(argv)-1] != expected {
+			t.Fatal("restore cannot retry a handoff without a destination conversation", argv)
 		}
 		if source.SessionID != "source-conversation" {
 			t.Fatal("source mutated")
@@ -183,7 +195,7 @@ func TestCodexHookTracksCorrectPaneAndRestoresID(t *testing.T) {
 	if recorded.SessionID != "actual-codex-id" || recorded.Status != statusBusy {
 		t.Fatal(recorded)
 	}
-	saved, err := mux.capture()
+	saved, err := loadWorkspace(mux.WS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,7 +301,7 @@ func TestTerminalHandoffPreservesCombinedPaneAndRejectsMissingExecutable(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	source := Slot{ID: newUUID(), Kind: kindClaude, Alias: "source", Cwd: root, SessionID: "original-id", ClaudeAlias: "claude"}
+	source := Slot{ID: newUUID(), Kind: kindClaude, Alias: "source", Cwd: root, SessionID: "original-id", ClaudeAlias: "claude", Parent: "coordinator"}
 	win, err := launcher.openSlot(mux, "test", true, &source, false)
 	if err != nil {
 		t.Fatal(err)
@@ -327,12 +339,28 @@ func TestTerminalHandoffPreservesCombinedPaneAndRejectsMissingExecutable(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	if recorded.ClaudeAlias != "codex" || recorded.Alias != source.Alias || recorded.SessionID != "" {
+	if recorded.ClaudeAlias != "codex" || recorded.Alias != source.Alias || recorded.SessionID != "" || recorded.Parent != source.Parent {
 		t.Fatal("invalid destination metadata", recorded)
 	}
 	afterSiblingPID, _ := mux.Run("display", "-p", "-t", other, "#{pane_pid}")
 	if siblingPID != afterSiblingPID {
 		t.Fatal("restarted sibling pane")
+	}
+	saved, err := loadWorkspace(mux.WS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := saved.Tabs[0].Slots[0]
+	if restored.ID != source.ID || restored.Transfer == nil || restored.Transfer.SessionID != source.SessionID {
+		t.Fatal("saved workspace lost the unfinished handoff", restored)
+	}
+	argv, _ := launcher.claudeArgv(&restored, true)
+	if argv[len(argv)-1] != next.InitialMessage {
+		t.Fatal("restore lost the prompt before Codex assigned a conversation ID", argv)
+	}
+	back, err := replaceAgentPane(mux, pane, "claude", "claude", cfg)
+	if err != nil || back.SessionID != source.SessionID || back.ID != source.ID {
+		t.Fatal("could not return to the original conversation", back, err)
 	}
 }
 
@@ -370,25 +398,31 @@ func TestHandoffSkillInvocationPrefix(t *testing.T) {
 	}
 }
 
-func TestCodexSkillPrefixRemainsLiteralThroughShellAlias(t *testing.T) {
+func TestImportedCodexAliasLaunchesNatively(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
 	cfg := defaultConfig()
 	cfg.ResumeCodexSkill = "$my-skill"
-	cfg.ClaudeAliases = []ClaudeAlias{{Name: "codex_shell", Command: "codex", ViaShell: true}}
+	alias, ok := parseClaudeAlias("codex_shell", "CODEX_HOME=/tmp/codex-home codex --model test-model")
+	if !ok {
+		t.Fatal("Codex alias was rejected")
+	}
+	old := shellAliasCache
+	t.Cleanup(func() { shellAliasCache = old })
+	shellAliasCache = map[string]ClaudeAlias{alias.Name: alias}
+	cfg.ClaudeAliases = []ClaudeAlias{{Name: alias.Name}}
 	next, err := handoffSlot(Slot{Kind: kindClaude, SessionID: "source-id", ClaudeAlias: "claude"}, "codex", cfg, "codex_shell")
 	if err != nil {
 		t.Fatal(err)
 	}
 	launcher := Launcher{WS: "not-running", Bin: "/cw", Cfg: cfg}
 	argv, _ := launcher.claudeArgv(&next, false)
-	if len(argv) != 3 || argv[1] != "-ic" {
-		t.Fatal("expected shell launcher", argv)
+	if !slices.Equal(argv[:3], []string{"codex", "--model", "test-model"}) {
+		t.Fatal("expected native Codex with the alias's arguments", argv)
 	}
-	out, err := exec.Command("/bin/sh", "-c", `codex_shell() { for arg do printf '%s\n' "$arg"; done; }; `+argv[2]).Output()
-	if err != nil {
-		t.Fatal(err)
+	if env := cfg.claudeAlias(alias.Name).launchEnv(); !slices.Equal(env, alias.Env) {
+		t.Fatal("expected the alias's environment", env)
 	}
-	if !strings.HasSuffix(strings.TrimSpace(string(out)), "$my-skill retoma la sesión de claude con id source-id") {
-		t.Fatalf("shell expanded the skill prefix: %q", out)
+	if got := argv[len(argv)-1]; got != "$my-skill retoma la sesión de claude con id source-id" {
+		t.Fatalf("changed the skill invocation: %q", got)
 	}
 }

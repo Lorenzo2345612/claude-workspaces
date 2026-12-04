@@ -540,7 +540,7 @@ func mcpStructTools() []mcpTool {
 	}
 	ws, tab, ses := str("Workspace (nombre o título)."), str("Pestaña: su número o su título."), str("Sesión: id o nombre.")
 	return []mcpTool{
-		{Name: "sesion", Description: "Maneja una sesión. nueva: abre una sesión con tipo=claude, tipo=codex o tipo=terminal en una pestaña, " +
+		{Name: "sesion", Description: "Maneja una sesión. nueva: abre Claude (tipo=claude), Codex nativo (tipo=codex) o un shell (tipo=terminal) en una pestaña, " +
 			"opcionalmente reanudando una conversación o dentro de una vista. cerrar, renombrar, alias (la reinicia con otro alias de Claude " +
 			"en su misma conversación), reiniciar, suspender, reanudar, enfocar, separar (la saca a una vista propia), reabrir (la última cerrada).",
 			InputSchema: obj([]string{"accion"}, map[string]any{
@@ -551,7 +551,7 @@ func mcpStructTools() []mcpTool {
 				"carpeta":      str("Carpeta donde empieza (nueva); por defecto la de la pestaña."),
 				"conversacion": str("Id de una conversación a reanudar (nueva)."), "vista": num("Vista (número) donde abrirla (nueva, solo app)."),
 			}), run: sessionAction},
-		{Name: "pestana", Description: "Maneja una pestaña. nueva (con titulo, carpeta e iniciar=claude|codex|terminal para abrirla con una sesión), " +
+		{Name: "pestana", Description: "Maneja una pestaña. nueva (con titulo, carpeta e iniciar=codex para empezar con Codex nativo, iniciar=claude para Claude o iniciar=terminal para un shell), " +
 			"renombrar, carpeta (donde empiezan sus sesiones nuevas), cerrar (cierra todas sus sesiones), suspender o reanudar todas sus sesiones, " +
 			"alias (todas sus sesiones de Claude a otro alias), seleccionar y mover (solo app).",
 			InputSchema: obj([]string{"accion"}, map[string]any{

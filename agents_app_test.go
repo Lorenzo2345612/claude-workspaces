@@ -180,3 +180,53 @@ func TestAppCreatesCodexSessionAndTabExplicitly(t *testing.T) {
 		}
 	}
 }
+
+func TestAppReopensHistoryInOriginalTabAndFocusesExistingSession(t *testing.T) {
+	isolateUsage(t)
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux unavailable")
+	}
+	dir := t.TempDir()
+	cfg := defaultConfig()
+	cfg.CodexCommand = filepath.Join(dir, "codex")
+	if err := os.WriteFile(cfg.CodexCommand, []byte("#!/bin/sh\nexec sleep 300\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	mux := Tmux{WS: "app-history-" + shortID()}
+	t.Cleanup(func() { _, _ = mux.Run("kill-server") })
+	l, err := newLauncher(mux.WS, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := Slot{Kind: kindShell, Cwd: dir}
+	if err := appOpenSlot(mux, l, &seed, false); err != nil {
+		t.Fatal(err)
+	}
+	layout := &appLayout{Active: "other", Tabs: []*appTab{{ID: "original", Title: "Origen", Dir: dir},
+		{ID: "other", Title: "Actual", Dir: dir, Views: []*appView{{ID: "shell", Slots: []string{seed.ID}}}}}}
+	if err := mux.storeLayout(layout); err != nil {
+		t.Fatal(err)
+	}
+	e := sessionHistoryEntry{Agent: "codex", Tab: "Origen", TabDir: dir, At: time.Now(),
+		Slot: Slot{ID: newUUID(), Kind: kindClaude, ClaudeAlias: "codex", SessionID: "archived-id", Alias: "Archivo", Cwd: dir}}
+	if err := saveWorkspace(&Workspace{Name: mux.WS, History: []sessionHistoryEntry{e}}); err != nil {
+		t.Fatal(err)
+	}
+	req := &doReq{Action: "slot.history", Tab: "other", History: e.key()}
+	result, err := wsAction(mux, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := result["slot"].(string)
+	if _, err := wsAction(mux, req); err != nil {
+		t.Fatal(err)
+	}
+	after := mux.loadLayout()
+	tab, view := after.findSlot(id)
+	if tab == nil || tab.ID != "original" || len(tab.Views) != 1 || view.Focus != id {
+		t.Fatal("history reopened the conversation in the wrong place or created a duplicate", after)
+	}
+}

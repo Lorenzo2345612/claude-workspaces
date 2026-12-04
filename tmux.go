@@ -92,29 +92,68 @@ func (t Tmux) createWindow(w windowSpec) (string, error) {
 		args = []string{"new-window", "-d", "-t", w.session + ":"}
 	}
 	args = append(args, "-P", "-F", "#{window_id}"+sep+"#{pane_id}", "-n", w.name)
-	ids, err := t.Run(append(args, t.processArgs(w)...)...)
+	ids, err := t.Run(append(args, t.newPaneArgs(w)...)...)
 	if err != nil {
 		return "", err
 	}
 	f := strings.Split(ids, sep)
-	return f[0], t.setSlotOptions(f[1], w)
+	return f[0], t.finishNewPane(f[1], w)
 }
 
 // createPane opens a slot as a new pane of an existing view, next to target (a pane or window).
 func (t Tmux) createPane(w windowSpec, target string) (string, error) {
 	args := []string{"split-window", "-d", "-h", "-t", target, "-P", "-F", "#{pane_id}"}
-	pane, err := t.Run(append(args, t.processArgs(w)...)...)
+	pane, err := t.Run(append(args, t.newPaneArgs(w)...)...)
 	if err != nil {
 		return "", err
 	}
-	return pane, t.setSlotOptions(pane, w)
+	return pane, t.finishNewPane(pane, w)
+}
+
+func (t Tmux) newPaneArgs(w windowSpec) []string {
+	if w.slot.Kind == kindClaude {
+		// Install the pane options before the real CLI can exit or call a hook.
+		return []string{"-c", w.slot.Cwd, "/bin/sleep", "60"}
+	}
+	return t.processArgs(w)
+}
+
+func (t Tmux) finishNewPane(pane string, w windowSpec) error {
+	if w.slot.Kind == kindClaude {
+		return t.respawnPane(pane, w)
+	}
+	return t.setSlotOptions(pane, w)
+}
+
+func (t Tmux) respawnPane(pane string, w windowSpec) error {
+	args := append(t.slotOptionsArgs(pane, w), ";", "respawn-pane", "-k", "-t", pane)
+	_, err := t.Run(append(args, t.processArgs(w)...)...)
+	return err
+}
+
+// keepAgentPanes updates panes created before cw retained successful agent exits.
+func (t Tmux) keepAgentPanes() {
+	rows, err := t.Lines("list-panes", "-a", "-F", "#{pane_id}"+sep+"#{@cw_kind}"+sep+"#{remain-on-exit}")
+	if err != nil {
+		return
+	}
+	var args []string
+	for _, row := range rows {
+		if len(row) == 3 && row[1] == kindClaude && row[2] != "on" {
+			args = append(args, "set", "-p", "-t", row[0], "remain-on-exit", "on", ";")
+		}
+	}
+	if len(args) > 0 {
+		_, _ = t.Run(args[:len(args)-1]...)
+	}
 }
 
 func (t Tmux) processArgs(w windowSpec) []string {
-	args := append([]string{"-c", w.slot.Cwd}, cwPaneEnv(t.WS, w.slot.ID)...)
+	args := []string{"-c", w.slot.Cwd}
 	for _, kv := range w.env {
 		args = append(args, "-e", kv)
 	}
+	args = append(args, cwPaneEnv(t.WS, w.slot.ID)...)
 	return append(args, w.argv...)
 }
 
@@ -126,7 +165,7 @@ func (t Tmux) setSlotOptions(pane string, w windowSpec) error {
 }
 
 func (t Tmux) slotOptionsArgs(pane string, w windowSpec) []string {
-	return []string{
+	args := []string{
 		"set", "-p", "-t", pane, "@cw_slot", w.slot.ID, ";",
 		"set", "-p", "-t", pane, "@cw_kind", w.slot.Kind, ";",
 		"set", "-p", "-t", pane, "@cw_alias", w.name, ";",
@@ -136,8 +175,13 @@ func (t Tmux) slotOptionsArgs(pane string, w windowSpec) []string {
 		"set", "-p", "-t", pane, "@cw_args", argsToOption(w.slot.Args), ";",
 		"set", "-p", "-t", pane, "@cw_claude_alias", w.slot.ClaudeAlias, ";",
 		"set", "-p", "-t", pane, "@cw_suspended", boolOpt(w.slot.Suspended), ";",
-		"set", "-p", "-t", pane, "@cw_parent", w.slot.Parent,
+		"set", "-p", "-t", pane, "@cw_parent", w.slot.Parent, ";",
+		"set", "-p", "-t", pane, "@cw_transfer", w.slot.Transfer.paneOption(),
 	}
+	if w.slot.Kind == kindClaude {
+		args = append(args, ";", "set", "-p", "-t", pane, "remain-on-exit", "on")
+	}
+	return args
 }
 
 func (t Tmux) setTabOptions(session string, tab Tab) error {
@@ -165,7 +209,7 @@ func (t Tmux) capture() (*Workspace, error) {
 		"#{session_name}", "#{window_index}", "#{window_active}", "#{pane_index}", "#{pane_active}",
 		"#{@cw_slot}", "#{@cw_kind}", "#{@cw_alias}", "#{@cw_cwd}", "#{@cw_sid}", "#{@cw_status}",
 		"#{pane_current_path}", "#{@cw_args}", "#{@cw_claude_alias}", "#{window_layout}", "#{window_panes}", "#{@cw_suspended}",
-		"#{@cw_parent}", "#{@cw_has_panel}",
+		"#{@cw_parent}", "#{@cw_has_panel}", "#{@cw_transfer}", "#{pane_dead}",
 	}, sep))
 	if err != nil {
 		return nil, err
@@ -211,7 +255,8 @@ func (t Tmux) capture() (*Workspace, error) {
 				tab.Layouts = append(tab.Layouts, layout)
 			}
 			slot := Slot{ID: p[5], Kind: p[6], Alias: p[7], Cwd: p[8], SessionID: p[9], Status: p[10],
-				Args: argsFromOption(p[12]), ClaudeAlias: p[13], View: view, Suspended: p[16] == "1", Parent: p[17]}
+				Args: argsFromOption(p[12]), ClaudeAlias: p[13], View: view, Suspended: p[16] == "1", Parent: p[17],
+				Transfer: transferFromOption(p[19])}
 			if slot.Kind == "" { // a pane opened with plain tmux keys: keep it as a shell
 				slot.Kind = kindShell
 			}
@@ -224,7 +269,7 @@ func (t Tmux) capture() (*Workspace, error) {
 			if slot.Kind == kindShell {
 				slot.Cwd = p[11]
 				slot.SessionID, slot.Status = "", ""
-			} else if slot.Status == statusSleeping || slot.Status == "" {
+			} else if slot.Status == statusSleeping || slot.Status == "" || p[20] == "1" {
 				slot.Status = statusIdle
 			}
 			if slot.Cwd == "" {

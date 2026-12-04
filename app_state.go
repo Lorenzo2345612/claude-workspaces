@@ -7,7 +7,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"time"
 )
 
 // In the app, a workspace still runs on its own tmux server, but every session is a tmux
@@ -206,14 +205,14 @@ func (t Tmux) listSlotPanes() (map[string]paneInfo, error) {
 	rows, err := t.Lines("list-panes", "-a", "-F", strings.Join([]string{
 		"#{session_name}", "#{pane_id}", "#{@cw_slot}", "#{@cw_kind}", "#{@cw_alias}", "#{@cw_cwd}", "#{@cw_sid}",
 		"#{@cw_status}", "#{@cw_args}", "#{@cw_claude_alias}", "#{pane_dead}", "#{pane_dead_status}", "#{pane_current_path}",
-		"#{@cw_suspended}", "#{@cw_parent}",
+		"#{@cw_suspended}", "#{@cw_parent}", "#{@cw_transfer}",
 	}, sep))
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]paneInfo{}
 	for _, r := range rows {
-		if len(r) != 15 || !strings.HasPrefix(r[0], slotPrefix) {
+		if len(r) != 16 || !strings.HasPrefix(r[0], slotPrefix) {
 			continue
 		}
 		id := strings.TrimPrefix(r[0], slotPrefix)
@@ -226,7 +225,8 @@ func (t Tmux) listSlotPanes() (map[string]paneInfo, error) {
 		}
 		out[id] = paneInfo{session: r[0], pane: r[1], dead: r[10] == "1", deadStatus: r[11], path: r[12],
 			slot: Slot{ID: id, Kind: kind, Alias: r[4], Cwd: r[5], SessionID: r[6], Status: r[7],
-				Args: argsFromOption(r[8]), ClaudeAlias: r[9], Suspended: r[13] == "1", Parent: r[14]}}
+				Args: argsFromOption(r[8]), ClaudeAlias: r[9], Suspended: r[13] == "1", Parent: r[14],
+				Transfer: transferFromOption(r[15])}}
 	}
 	return out, nil
 }
@@ -341,7 +341,7 @@ func appCapture(t Tmux) (*Workspace, error) {
 				if s.Kind == kindShell {
 					s.Cwd = p.path
 					s.SessionID, s.Status = "", ""
-				} else if s.Status == statusSleeping || s.Status == "" {
+				} else if s.Status == statusSleeping || s.Status == "" || p.dead {
 					s.Status = statusIdle
 				}
 				if s.Cwd == "" {
@@ -373,16 +373,8 @@ func appCapture(t Tmux) (*Workspace, error) {
 
 // appSave writes the state of a running app workspace.
 func appSave(ws string) error {
-	t := Tmux{WS: ws}
-	w, err := appCapture(t)
-	if err != nil {
-		return err
-	}
-	if len(w.Tabs) == 0 {
-		return nil
-	}
-	w.SavedAt = time.Now()
-	return saveWorkspace(w)
+	_, err := saveRunningWorkspace(Tmux{WS: ws}, true)
+	return err
 }
 
 // appStartServer starts the tmux server of a workspace in app mode, with its keeper session.
@@ -498,6 +490,7 @@ func appEnsure(ws, dir, title string, seed *Tab) error {
 		if !appMode(t) {
 			return errInTerminal
 		}
+		t.keepAgentPanes()
 		return nil
 	}
 	if err := checkTmux(); err != nil {

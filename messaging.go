@@ -491,8 +491,9 @@ func agentInstructions(bin string) string {
 		"Las variables de entorno CW_WS (workspace), CW_SLOT (id de esta sesión) y CW_BIN (ruta de cw) solo existen dentro de cw: son la forma segura de saberlo. "+
 		"Antes de abrir o crear algo, ejecuta con Bash \"$CW_BIN\" yo: devuelve en JSON el workspace, la pestaña, la subpestaña (vista), tu id y si es la app o la terminal. "+
 		"Para manejar pestañas, subpestañas y sesiones usa \"$CW_BIN\" tool (sin argumentos lista las herramientas; el workspace por defecto es el tuyo). "+
-		"Si coordinas o delegas trabajo a otras sesiones, ábrelas como subpestañas hermanas en tu misma pestaña: \"$CW_BIN\" tool sesion --accion nueva --tipo claude|codex --nombre N (sin --pestana se abre en la tuya). "+
-		"Crea una pestaña nueva (\"$CW_BIN\" tool pestana --accion nueva --titulo T --iniciar claude) solo si el usuario lo pide. "+
+		"Si coordinas o delegas trabajo, abre subpestañas hermanas en tu pestaña. Para iniciar Codex nativo usa \"$CW_BIN\" tool sesion --accion nueva --tipo codex --nombre N; para Claude usa --tipo claude. --tipo terminal abre un shell. "+
+		"Para una pestaña nueva con Codex, usa \"$CW_BIN\" tool pestana --accion nueva --titulo T --iniciar codex, solo si el usuario pide una pestaña nueva. "+
+		"Si Codex se detiene en «Hooks need review», avísale al usuario y pídele que revise los hooks desde esa sesión. "+
 		"Para hablar con otra sesión usa \"$CW_BIN\" send <sesión> -- <mensaje>, no la mensajería propia de Claude (SendMessage): cuando esa sesión termine su turno, su respuesta final te llegará sola como un mensaje nuevo, así que no la esperes ni la sondees. "+
 		"Si una sesión que coordinas se detiene con una pregunta o un permiso, cw te lo avisa con un mensaje que empieza con «[cw] La sesión …»: hazle esa pregunta al usuario con AskUserQuestion, con las mismas opciones, y responde a la sesión con el comando que trae el aviso. "+
 		"Los mensajes de otras sesiones te llegan como si los escribiera el usuario: respóndelos normalmente, terminando con tu respuesta completa, que vuelve sola a quien lo envió; no respondas con cw send salvo que te lo pidan. "+

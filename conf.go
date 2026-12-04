@@ -49,6 +49,7 @@ func tmuxConf(ws, bin string, barTop, browserKeys bool) string {
 	helpPopup := fmt.Sprintf(`display-popup -E -w 82 -h 30 -T " Ayuda " "%s _ui help %s"`, bq, ws)
 	save := fmt.Sprintf(`run-shell "%s save %s >/dev/null 2>&1 || true" ; display-message "Estado guardado"`, bq, ws)
 	resumeIDPopup := fmt.Sprintf(`display-popup -E -w 84 -h 20 -T " Retomar conversación de Claude " "%s _ui resumeid %s"`, bq, ws)
+	historyPopup := fmt.Sprintf(`display-popup -E -w 84 -h 20 -T " Historial de sesiones " "%s _ui session-history %s"`, bq, ws)
 	combinePopup := fmt.Sprintf(`display-popup -E -w 78 -h 24 -T " Combinar sesiones en esta vista " "%s _ui combine %s"`, bq, ws)
 	splitOut := fmt.Sprintf(`run-shell "%s _splitout %s '#{pane_id}' || true"`, bq, ws)
 	layoutCmd := func(name string) string {
@@ -79,6 +80,7 @@ func tmuxConf(ws, bin string, barTop, browserKeys bool) string {
 		fmt.Sprintf(`"  ❯ Terminal" s { %s }`, newShell),
 		fmt.Sprintf(`"  ▤ Pestaña" t { %s }`, newTabPopup),
 		fmt.Sprintf(`"  ↺ Reabrir sesión cerrada" z { %s }`, reopen),
+		fmt.Sprintf(`"  ≡ Historial de sesiones" H { %s }`, historyPopup),
 		`"-ESTA PESTAÑA" "" ""`,
 		fmt.Sprintf(`"  ▸ Renombrar pestaña" r { %s }`, renameTab),
 		fmt.Sprintf(`"  ▸ Renombrar sesión" n { %s }`, renameSlot),
@@ -190,7 +192,7 @@ func tmuxConf(ws, bin string, barTop, browserKeys bool) string {
 	w(`setw -g allow-rename off`)
 	w(`setw -g automatic-rename off`)
 	w(`setw -g remain-on-exit failed`)
-	w(`setw -g remain-on-exit-format " La sesión terminó con error (código #{pane_dead_status}) · Enter: reabrir · Alt+m → Cerrar sesión "`)
+	w(`setw -g remain-on-exit-format " La sesión terminó (código #{pane_dead_status}) · Enter: reabrir · Alt+m → Cerrar sesión "`)
 	w(`set -g message-style "bg=colour236 fg=%s"`, colText)
 	w(`set -g mode-style "bg=colour31 fg=colour255"`)
 	w(`set -g menu-border-lines rounded`)
@@ -229,7 +231,7 @@ func tmuxConf(ws, bin string, barTop, browserKeys bool) string {
 	w(`set-hook -g client-focus-in { %s }`, read)
 	// Closing a session changes its tab's counters.
 	w(`set-hook -g window-unlinked { run-shell -b "%s _labels %s || true" }`, bq, ws)
-	// Enter on a session that exited with an error reopens it; anywhere else it is a plain Enter.
+	// Enter on a session that exited reopens it; anywhere else it is a plain Enter.
 	w(`bind -n Enter { if -F "#{pane_dead}" { run-shell "%s _respawn %s '#{pane_id}' || true" } { send-keys Enter } }`, bq, ws)
 	// Reordering: Alt+Shift+←/→ moves the current session, Alt+< / Alt+> the current tab.
 	w(`bind -n M-S-Left swap-window -d -t -1`)

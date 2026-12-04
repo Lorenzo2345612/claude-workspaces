@@ -28,6 +28,10 @@ var trustDialogRe = regexp.MustCompile(`(?i)(is this a project you created or on
 
 func isTrustDialog(screen string) bool { return trustDialogRe.MatchString(screen) }
 
+func isCodexHookReview(screen string) bool {
+	return strings.Contains(screen, "Hooks need review") && strings.Contains(screen, "Review hooks")
+}
+
 // trustQuestion describes the trust prompt as a question with numbered options.
 func trustQuestion(s *mcpSession, screen string) map[string]any {
 	return map[string]any{"sesion": s.Name, "id": s.ID, "estado": "pregunta", "confianza": true, "permiso": true,

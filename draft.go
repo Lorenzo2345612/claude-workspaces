@@ -258,24 +258,33 @@ func waitReady(s *mcpSession, codex bool) (draftBox, error) {
 		if b, err = readDraftBox(s, codex); err != nil {
 			return b, err
 		}
-		if !b.found {
-			if screen, _ := screenOf(s, 0); isTrustDialog(screen) {
-				return b, trustError(s) // waiting for the user, not starting: say so at once
-			}
-		}
 		if b.found {
 			if steady++; steady >= 3 {
 				return b, nil
 			}
 		} else {
 			steady = 0
+			if err := startupDialogError(s, codex); err != nil {
+				return b, err
+			}
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
-	if screen, _ := screenOf(s, 0); isTrustDialog(screen) {
-		return b, trustError(s)
+	if err := startupDialogError(s, codex); err != nil {
+		return b, err
 	}
 	return b, fmt.Errorf("%s no muestra su caja de texto (¿está arrancando o tiene un diálogo abierto?); no envié nada", s.Name)
+}
+
+func startupDialogError(s *mcpSession, codex bool) error {
+	screen, _ := screenOf(s, 0)
+	if codex && isCodexHookReview(screen) {
+		return fmt.Errorf("%s está esperando que el usuario revise los hooks en el panel de Codex. Abre la sesión y elige «Review hooks»; después vuelve a enviar el mensaje", s.Name)
+	}
+	if isTrustDialog(screen) {
+		return trustError(s)
+	}
+	return nil
 }
 
 // waitBox polls the input box until cond holds or the time runs out.

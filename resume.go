@@ -127,6 +127,14 @@ func uiResumeByID(ws string) error {
 // pickConversation lists recent conversations and filters them as the user types.
 // It returns nil on cancel; open marks conversations already in a session.
 func pickConversation(cfg Config, open map[string]string) (*foundConv, error) {
+	var all []foundConv
+	guesser := newAliasGuesser(cfg)
+	return pickConversationList("Busca una conversación de Claude por nombre, texto, carpeta o ID.", "Siguiente", open,
+		func() { all = scanConversations(cfg) },
+		func(query string) []foundConv { return filterConversations(all, query, guesser) })
+}
+
+func pickConversationList(instructions, submit string, open map[string]string, load func(), filter func(string) []foundConv) (*foundConv, error) {
 	var input []rune
 	var found []foundConv
 	sel := 0
@@ -134,17 +142,15 @@ func pickConversation(cfg Config, open map[string]string) (*foundConv, error) {
 	var hits []hit
 	// Scan once when the dialog opens and filter in memory while typing: a scan has to stat
 	// every transcript of every account, too slow to repeat on each keystroke.
-	var all []foundConv
-	loading := true
-	guesser := newAliasGuesser(cfg)
+	loading := load != nil
 	lookup := func() {
-		found = filterConversations(all, string(input), guesser)
+		found = filter(string(input))
 		sel = 0
 		msg = ""
 	}
 	draw := func() {
 		var s screen
-		s.at(2, 4, sgrMuted+"Elige una conversación de Claude o busca por nombre, texto, carpeta o ID."+sgrReset)
+		s.at(2, 4, sgrMuted+instructions+sgrReset)
 		s.at(4, 4, "Buscar")
 		s.at(4, 17, sgrFocus+" "+fit(string(input), fieldWidth-1)+sgrReset)
 		row := 6
@@ -166,7 +172,7 @@ func pickConversation(cfg Config, open map[string]string) (*foundConv, error) {
 			if name == "" {
 				name = f.conv.First
 			}
-			line := " " + fit(f.conv.ID[:min(8, len(f.conv.ID))], 9) + fit(name, 18) + fit(whenES(f.conv.Modified), 11) + fit(shortPath(f.cwd), 22) + " "
+			line := " " + fit(f.conv.ID[:min(8, len(f.conv.ID))], 9) + fit(name, 18) + fit(f.conv.Alias, 11) + fit(whenES(f.conv.Modified), 11) + fit(shortPath(f.cwd), 22) + " "
 			if i == sel {
 				line = sgrSel + line + sgrReset
 			}
@@ -185,7 +191,7 @@ func pickConversation(cfg Config, open map[string]string) (*foundConv, error) {
 			s.at(foot-1, 4, sgrRed+msg+sgrReset)
 		}
 		s.place(foot, 4, []lineItem{buttonLine(0, btnDef{label: "Cancelar", id: "cancel"},
-			btnDef{label: "Siguiente", id: "next", primary: true})})
+			btnDef{label: submit, id: "next", primary: true})})
 		s.at(4, 18+min(len(input), fieldWidth-2), "\033[?25h")
 		s.closeX("cancel")
 		hits = s.hits
@@ -193,9 +199,11 @@ func pickConversation(cfg Config, open map[string]string) (*foundConv, error) {
 	}
 	setRaw(true)
 	defer setRaw(false)
-	draw()
-	all = scanConversations(cfg)
-	loading = false
+	if loading {
+		draw()
+		load()
+		loading = false
+	}
 	lookup()
 	draw()
 	for {

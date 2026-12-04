@@ -195,6 +195,7 @@ function pruneTerms() {
 // ---------- keyboard ----------
 function shortcut(ev) {
   if (!$('.scrim') && ev.altKey && !ev.ctrlKey && !ev.metaKey && ev.key.toLowerCase() === 'b') { dlgNotifications(); return true; }
+  if (ev.altKey && !ev.ctrlKey && !ev.metaKey && ev.key.toLowerCase() === 'g') { toggleMeter(); return true; }
   if (!S.ws || !S.state || $('.scrim')) return false;
   if (browserShortcut(ev)) return true;
   if (!ev.altKey || ev.ctrlKey || ev.metaKey) return false;
@@ -408,7 +409,7 @@ function renderKids(app) {
 function dotFor(s) {
   if (!s) return h('span', { class: 'd' });
   if (s.kind !== 'claude') return h('span', { class: 'shellmark' }, '❯');
-  if (s.dead) return h('span', { class: 'd dead', title: 'terminó con error' });
+  if (s.dead) return h('span', { class: 'd dead', title: 'terminó' });
   return h('span', { class: 'd ' + (s.status || 'idle'), title: statusLabel[s.status] || 'lista' });
 }
 
@@ -443,7 +444,7 @@ function renderStatus(el) {
   const left = [];
   if (s) {
     left.push(dotFor(s));
-    left.push(h('span', {}, s.kind === 'claude' ? (s.dead ? 'terminó con error' : statusLabel[s.status] || 'lista') + (s.alias ? ' · ' + s.alias : '') : 'terminal'));
+    left.push(h('span', {}, s.kind === 'claude' ? (s.dead ? 'terminó' : statusLabel[s.status] || 'lista') + (s.alias ? ' · ' + s.alias : '') : 'terminal'));
     if (view.slots.length > 1) left.push(h('span', { class: 'sep' }, view.slots.length + ' sesiones · ' + { cols: 'columnas', rows: 'filas', grid: 'cuadrícula' }[view.layout || 'cols']));
   }
   const keys = S.config && S.config.browser_keys === false
@@ -585,7 +586,7 @@ function renderStage(stage) {
         h('span', {}, h('b', {}, s.name), ' está suspendida: no corre Claude.'),
         h('button', { class: 'btn primary', onclick: () => act('slot.wake', { slot: id }) }, 'Reanudar')));
       if (state === 'dead') slot.append(h('div', { class: 'banner err' }, h('span', { class: 'd dead' }),
-        h('span', {}, h('b', {}, s.name), ' terminó con error (código ' + (s.deadStatus || '?') + ').'),
+        h('span', {}, h('b', {}, s.name), ' terminó' + (s.deadStatus ? ' (código ' + s.deadStatus + ')' : '') + '.'),
         h('button', { class: 'btn', onclick: () => act('slot.close', { slot: id }) }, 'Cerrar'),
         h('button', { class: 'btn primary', onclick: () => act('slot.respawn', { slot: id }) }, 'Reabrir')));
       if (host) host.classList.toggle('faded', state !== '');
@@ -907,6 +908,7 @@ function wsMenu(x, y) {
     { label: 'Carpeta por defecto…', k: S.state.dirShort, run: () => dlgDir('Carpeta por defecto del workspace', 'Las pestañas nuevas empiezan aquí.', S.state.dirShort, v => act('ws.dir', { dir: v })) },
     { label: 'Guardar ahora', run: () => act('ws.save').then(() => toast('Estado guardado')) },
     { label: 'Reabrir sesión cerrada', k: 'Ctrl ⇧ T', run: () => act('slot.reopen', { tab: curTab()?.id, ...stageSize() }) },
+    { label: 'Historial de sesiones…', run: dlgSessionHistory },
     { label: 'Alias de agente de todo…', run: () => dlgBulkAlias('all', '') },
     { label: 'Uso de Claude…', run: () => dlgUsage() },
     { label: 'Recursos…', run: () => dlgResources() },
@@ -915,6 +917,45 @@ function wsMenu(x, y) {
     { label: 'Ajustes', k: 'Alt ,', run: () => dlgSettings('general') },
     { label: 'Apagar y guardar', danger: true, run: () => confirmStop() },
   ], x, y);
+}
+
+async function dlgSessionHistory() {
+  const ws = S.ws;
+  let entries;
+  try { entries = await api.get('session-history', { ws }); }
+  catch (err) { toast(err.message, true); return; }
+  if (ws !== S.ws) return;
+  const search = h('input', { class: 'input', type: 'search', 'aria-label': 'Buscar en el historial',
+    placeholder: 'Buscar por sesión, agente, pestaña, carpeta o ID' });
+  const list = h('div', { class: 'session-history' });
+  const dialog = modal({ title: 'Historial de sesiones', sub: S.state.title, width: '660px',
+    body: [search, list], buttons: [{ label: 'Cerrar' }] });
+  const draw = () => {
+    const query = search.value.trim().toLocaleLowerCase();
+    const matching = entries.filter(e => [e.name, e.agent, e.alias, e.tab, e.dir, e.id].join(' ').toLocaleLowerCase().includes(query));
+    list.replaceChildren(...matching.map(e => {
+      const agent = e.agent === 'codex' ? 'Codex' : 'Claude';
+      const date = new Date(e.at);
+      const label = e.open ? 'Ir a la sesión' : 'Retomar';
+      return h('div', { class: 'session-history-row' },
+        h('div', { class: 'session-history-copy' }, h('b', {}, e.name),
+          h('div', { class: 'hint' }, [agent, e.alias !== e.agent && e.alias, e.tab].filter(Boolean).join(' · ')),
+          h('div', { class: 'hint', title: e.dir }, e.dir)),
+        h('div', { class: 'session-history-action' },
+          h('button', { class: 'btn', 'aria-label': label + ' ' + e.name, onclick: async ev => {
+            const button = ev.currentTarget;
+            button.disabled = true; dialog.err.textContent = '';
+            try { await api.do('slot.history', { ws, tab: curTab()?.id, history: e.id, ...stageSize() }); dialog.close(); }
+            catch (err) { dialog.err.textContent = err.message; }
+            finally { button.disabled = false; }
+          } }, label),
+          date.getFullYear() > 1 ? h('small', {}, date.toLocaleDateString('es-MX')) : null));
+    }));
+    if (!matching.length) list.append(h('p', { class: 'hint' }, entries.length
+      ? 'Ninguna sesión coincide con la búsqueda.' : 'Aquí aparecerán las conversaciones de Claude y Codex que abras en este workspace.'));
+  };
+  search.addEventListener('input', draw);
+  draw();
 }
 
 // ---------- dialogs ----------
@@ -991,7 +1032,43 @@ async function loadConfig() {
   const c = await api.get('config');
   S.sounds = c.sounds || []; S.config = c.config; S.aliases = c.aliases; S.defaultAlias = c.default; S.shellAliases = c.shellAliases || []; S.configFile = c.configFile;
   applyTheme(S.config.theme, S.config.app_mode);
+  applyMeter();
   return c;
+}
+
+// ---------- meter ----------
+// CPU, memory and disk of the machine cw runs on (the WSL VM on Windows), drawn like a game's
+// on-screen display in the top right corner. It lets clicks through; Alt+G or Ajustes →
+// Apariencia turn it off.
+let meterTimer = 0;
+function meterOn() { return S.config?.app_meter !== false; }
+function applyMeter() {
+  let el = $('#meter');
+  if (!meterOn()) { clearInterval(meterTimer); meterTimer = 0; el?.remove(); return; }
+  if (!el) { el = h('div', { id: 'meter', class: 'meter', 'aria-hidden': 'true' }); el.hidden = true; document.body.append(el); }
+  if (!meterTimer) { meterTimer = setInterval(drawMeter, 1000); drawMeter(); }
+}
+async function drawMeter() {
+  const el = $('#meter');
+  if (!el || document.hidden) return;
+  let s;
+  try { s = await api.get('stats'); } catch { return; }
+  if (!s.ok || !meterOn()) { el.hidden = true; return; }
+  const GB = 1073741824, gb = b => (b / GB).toFixed(b < 10 * GB ? 1 : 0);
+  const heat = f => f >= 0.9 ? ' hot' : f >= 0.75 ? ' warm' : '';
+  const row = (label, value, unit, frac) => [h('span', { class: 'l' }, label), h('span', { class: 'v' + heat(frac) }, value), h('span', { class: 'u' }, unit)];
+  el.replaceChildren(
+    ...(S.info?.platform === 'wsl' ? [h('span', { class: 't' }, 'WSL')] : []),
+    ...row('CPU', Math.round(s.cpu) + '', '%', s.cpu / 100),
+    ...row('RAM', gb(s.memUsed) + '/' + gb(s.memTotal), 'GB', s.memUsed / s.memTotal),
+    ...(s.swapUsed > 256 * 1048576 ? row('SWAP', gb(s.swapUsed), 'GB', 0) : []),
+    ...row('DISCO', gb(s.diskUsed) + '/' + gb(s.diskTotal), 'GB', s.diskUsed / s.diskTotal));
+  el.hidden = false;
+}
+function toggleMeter() {
+  const on = !meterOn();
+  S.config.app_meter = on; applyMeter();
+  api.do('config.set', { config: { app_meter: on } }).catch(e => toast(e.message, true));
 }
 function agentAlias(agent, preferred = S.defaultAlias) {
   const choices = S.aliases.filter(a => a.agent === agent);
@@ -1304,7 +1381,9 @@ async function dlgSettings(section) {
         h('div', { class: 'setrow' }, h('div', {}, 'Tamaño de letra de las terminales'),
           seg([12, 13, 14, 15, 16].map(v => ({ value: v, label: String(v) })), Math.round(fs), v => set({ app_font_size: v }).then(() => {
             for (const t of terms.values()) { t.term.options.fontSize = v; t.refit(); }
-          }))));
+          }))),
+        h('div', { class: 'setrow' }, h('div', {}, 'Medidor de recursos', h('small', {}, 'CPU, RAM y disco' + (S.info?.platform === 'wsl' ? ' de WSL' : '') + ' arriba a la derecha, como el OSD de los juegos. Alt+G lo enciende o apaga.')),
+          h('button', { class: 'toggle' + (meterOn() ? ' on' : ''), onclick: () => set({ app_meter: !meterOn() }).then(draw) }, h('i'))));
     } else {
       const k = (a, b) => [h('div', {}, ...a.split(' ').map(x => h('kbd', {}, x))), h('span', {}, b)];
       sec.replaceChildren(h('h3', {}, 'Atajos'), h('div', { class: 'keys' },
@@ -1314,7 +1393,7 @@ async function dlgSettings(section) {
         k('Ctrl+T', 'nueva sesión de Claude en la pestaña'), k('Ctrl+W', 'cerrar la sesión'), k('Ctrl+Shift+T', 'reabrir la última sesión cerrada'),
         k('Ctrl+Tab Ctrl+PgDn', 'sesión siguiente'), k('Ctrl+Shift+Tab Ctrl+PgUp', 'sesión anterior'), k('Ctrl+Shift+PgUp/PgDn', 'mover la sesión'),
         k('Ctrl+1…8 Ctrl+9', 'ir a la sesión N / a la última'),
-        k('Alt+M', 'menú del workspace'), k('Alt+,', 'configuración'), k('Alt+H', 'estos atajos'), k('Esc', 'cierra paneles y diálogos'),
+        k('Alt+M', 'menú del workspace'), k('Alt+G', 'mostrar u ocultar el medidor de recursos'), k('Alt+,', 'configuración'), k('Alt+H', 'estos atajos'), k('Esc', 'cierra paneles y diálogos'),
         k('Ctrl+C', 'copia si hay texto seleccionado (si no, lo recibe la sesión)'), k('Ctrl+V', 'pega'),
         k('Arrastrar', 'selecciona y copia texto de una sesión; Mayús+arrastrar selecciona sin pasar por tmux'),
         k('Clic derecho', 'acciones de la pestaña, la sesión o la vista')));

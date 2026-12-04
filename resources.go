@@ -49,40 +49,9 @@ func readProcs(interval time.Duration) map[int]*procInfo {
 }
 
 func readProcsLinux(interval time.Duration) map[int]*procInfo {
-	pageKB := int64(os.Getpagesize() / 1024)
-	sample := func() map[int]*procInfo {
-		entries, _ := os.ReadDir("/proc")
-		procs := map[int]*procInfo{}
-		for _, e := range entries {
-			pid, err := strconv.Atoi(e.Name())
-			if err != nil {
-				continue
-			}
-			data, err := os.ReadFile("/proc/" + e.Name() + "/stat")
-			if err != nil {
-				continue
-			}
-			// comm is in parentheses and may hold spaces: parse after the last ')'.
-			s := string(data)
-			open, close := strings.IndexByte(s, '('), strings.LastIndexByte(s, ')')
-			if open < 0 || close < open {
-				continue
-			}
-			f := strings.Fields(s[close+1:])
-			if len(f) < 22 {
-				continue
-			}
-			ppid, _ := strconv.Atoi(f[1])
-			utime, _ := strconv.ParseFloat(f[11], 64)
-			stime, _ := strconv.ParseFloat(f[12], 64)
-			rss, _ := strconv.ParseInt(f[21], 10, 64)
-			procs[pid] = &procInfo{pid: pid, ppid: ppid, rssKB: rss * pageKB, cpu: utime + stime, comm: s[open+1 : close]}
-		}
-		return procs
-	}
-	a := sample()
+	a := readProcSample()
 	time.Sleep(interval)
-	b := sample()
+	b := readProcSample()
 	const ticks = 100.0 // USER_HZ on every Linux we run on
 	for pid, p := range b {
 		if prev, ok := a[pid]; ok {
@@ -92,6 +61,38 @@ func readProcsLinux(interval time.Duration) map[int]*procInfo {
 		}
 	}
 	return b
+}
+
+func readProcSample() map[int]*procInfo {
+	pageKB := int64(os.Getpagesize() / 1024)
+	entries, _ := os.ReadDir("/proc")
+	procs := map[int]*procInfo{}
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		data, err := os.ReadFile("/proc/" + e.Name() + "/stat")
+		if err != nil {
+			continue
+		}
+		// comm is in parentheses and may hold spaces: parse after the last ')'.
+		s := string(data)
+		open, close := strings.IndexByte(s, '('), strings.LastIndexByte(s, ')')
+		if open < 0 || close < open {
+			continue
+		}
+		f := strings.Fields(s[close+1:])
+		if len(f) < 22 {
+			continue
+		}
+		ppid, _ := strconv.Atoi(f[1])
+		utime, _ := strconv.ParseFloat(f[11], 64)
+		stime, _ := strconv.ParseFloat(f[12], 64)
+		rss, _ := strconv.ParseInt(f[21], 10, 64)
+		procs[pid] = &procInfo{pid: pid, ppid: ppid, rssKB: rss * pageKB, cpu: utime + stime, comm: s[open+1 : close]}
+	}
+	return procs
 }
 
 // treeOf sums a process and all its descendants.

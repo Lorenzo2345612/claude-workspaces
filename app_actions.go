@@ -489,12 +489,46 @@ func wsAction(t Tmux, q *doReq) (map[string]any, error) {
 			}
 		}
 		return nil, nil
-	case "slot.reopen":
-		c, ok := popClosed(t)
-		if !ok {
-			return nil, errors.New("no hay sesiones cerradas para reabrir")
+	case "slot.reopen", "slot.history":
+		var s Slot
+		var at *appTab
+		ln, err := launcher(false)
+		if err != nil {
+			return nil, err
 		}
-		at := l.tab(c.Tab)
+		if q.Action == "slot.history" {
+			list, open, err := currentSessionHistory(t, cfg, true)
+			if err != nil {
+				return nil, err
+			}
+			if id := open[q.History]; id != "" {
+				return wsAction(t, &doReq{Action: "slot.focus", Slot: id})
+			}
+			for _, entry := range list {
+				if entry.key() == q.History {
+					s, err = entry.resumeSlot(ln)
+					if err != nil {
+						return nil, err
+					}
+					for _, tab := range l.Tabs {
+						if tab.Title == entry.Tab && tab.Dir == entry.TabDir {
+							at = tab
+							break
+						}
+					}
+					break
+				}
+			}
+			if s.ID == "" {
+				return nil, errors.New("esa conversación ya no aparece en el historial")
+			}
+		} else {
+			c, ok := popClosed(t)
+			if !ok {
+				return nil, errors.New("no hay sesiones cerradas para reabrir")
+			}
+			s, at = c.Slot, l.tab(c.Tab)
+		}
 		if at == nil {
 			at = l.tab(q.Tab)
 		}
@@ -505,11 +539,6 @@ func wsAction(t Tmux, q *doReq) (map[string]any, error) {
 			return nil, errors.New("no hay ninguna pestaña")
 		}
 		sizeHint()
-		ln, err := launcher(false)
-		if err != nil {
-			return nil, err
-		}
-		s := c.Slot
 		if err := appOpenSlot(t, ln, &s, s.Kind == kindClaude && s.SessionID != ""); err != nil {
 			return nil, err
 		}

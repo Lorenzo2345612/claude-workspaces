@@ -18,7 +18,7 @@ import (
 const quotaCheckEvery = 55 * time.Second
 
 // limitMessageRe recognises Claude Code's notice that the account hit its limit.
-var limitMessageRe = regexp.MustCompile(`(?i)(usage limit|limit reached|hit your (\w+ )?limit|límite de uso|limite alcanzado|límite alcanzado|out of (extra )?usage)`)
+var limitMessageRe = regexp.MustCompile(`(?i)(limit (reached|exceeded)|hit your (\w+ )?limit|l[ií]mite (de uso )?(alcanzado|agotado)|out of (extra )?usage)`)
 
 // quotaTick runs the check at most once every quotaCheckEvery across every cw process (the app's
 // server and the terminal workspaces' autosave both call it).
@@ -27,6 +27,11 @@ func quotaTick() {
 	if err != nil || !cfg.autoSwitchAlias() {
 		return
 	}
+	lock, err := usageLock("quota-check.lock", true)
+	if err != nil {
+		return
+	}
+	defer lock.Close()
 	stamp := filepath.Join(runDir(), "quota-check")
 	if st, err := os.Stat(stamp); err == nil && time.Since(st.ModTime()) < quotaCheckEvery {
 		return
@@ -69,39 +74,22 @@ func claudeLimits(cfg Config) []accountUsage {
 func autoSwitchWorkspace(ws string, cfg Config, accounts []accountUsage, out map[string]bool) {
 	t := Tmux{WS: ws}
 	rows, err := t.Lines("list-panes", "-a", "-F", strings.Join([]string{"#{pane_id}", "#{@cw_kind}", "#{@cw_alias}",
-		"#{@cw_claude_alias}", "#{@cw_status}", "#{pane_dead}"}, sep))
+		"#{@cw_claude_alias}", "#{@cw_status}"}, sep))
 	if err != nil {
 		return
 	}
 	var notes []string
 	for _, r := range rows {
-		if len(r) != 6 || r[1] != kindClaude || r[5] == "1" || r[4] == statusSleeping {
+		if len(r) != 5 || r[1] != kindClaude || r[4] == statusSleeping {
 			continue
 		}
-		pane, name, current := r[0], r[2], cfg.claudeAlias(r[3]).Name
-		if !out[current] {
+		pane, name, current := r[0], r[2], cfg.claudeAlias(r[3])
+		if current.isCodex() || !out[current.Name] {
 			continue
 		}
-		// Only sessions the limit actually stopped: working ones, or showing Claude's notice.
-		stuck := r[4] == statusBusy || r[4] == statusWaiting
-		if !stuck {
-			if text, err := t.Run("capture-pane", "-p", "-t", pane, "-S", "-15"); err == nil && limitMessageRe.MatchString(text) {
-				stuck = true
-			}
-		}
-		if !stuck {
-			continue
-		}
-		target := bestAliasWithQuota(cfg, current, accounts, out)
-		if target == "" {
-			continue
-		}
-		// Busy makes the restart send the continue message: the session resumes its work.
-		if _, err := t.Run("set", "-p", "-t", pane, "@cw_claude_alias", target, ";", "set", "-p", "-t", pane, "@cw_status", statusBusy); err != nil {
-			continue
-		}
-		if respawnSlot(ws, pane, true) == nil {
-			notes = append(notes, fmt.Sprintf("%s: %s → %s", name, current, target))
+		target := bestAliasWithQuota(cfg, current.Name, accounts, out)
+		if target != "" && switchForQuota(t, pane, cfg, current.Name, target) {
+			notes = append(notes, fmt.Sprintf("%s: %s → %s", name, current.Name, target))
 		}
 	}
 	if len(notes) == 0 {
@@ -113,6 +101,47 @@ func autoSwitchWorkspace(ws string, cfg Config, accounts []accountUsage, out map
 		_, _ = t.Run("set", "-g", optNotice, string(data))
 	}
 	saveNow(ws)
+}
+
+func switchForQuota(t Tmux, pane string, cfg Config, current, target string) bool {
+	lock, err := soundHookLock(t.WS, pane)
+	if err != nil {
+		return false
+	}
+	defer lock.Close()
+	source, err := paneSlot(t, pane)
+	if err != nil || source.Kind != kindClaude || source.Suspended || source.Status == statusSleeping ||
+		cfg.claudeAlias(source.ClaudeAlias).Name != current {
+		return false
+	}
+	capture := []string{"capture-pane", "-p", "-t", pane}
+	if dead, _ := t.Run("display", "-p", "-t", pane, "#{pane_dead}"); dead == "1" {
+		// tmux replaces the visible screen of a dead pane with its exit message.
+		capture = append(capture, "-S", "-40")
+	}
+	screen, err := t.Run(capture...)
+	if err != nil || !limitMessageRe.MatchString(screen) {
+		return false
+	}
+	alias := cfg.claudeAlias(target)
+	if path, _ := cfg.claudeTranscript(source.SessionID, alias); path == "" {
+		return false
+	}
+	cfg.LazyStart = false
+	l, err := newLauncher(t.WS, cfg)
+	if err != nil || l.checkAgentExecutable(alias, source.Cwd) != nil {
+		return false
+	}
+	if err := cmdSave(t.WS, true); err != nil {
+		return false
+	}
+	next := source
+	next.ClaudeAlias, next.Status = target, statusBusy
+	if err := t.respawnPane(pane, l.slotSpec("", false, &next, true)); err != nil {
+		_ = t.setSlotOptions(pane, windowSpec{slot: source, name: source.Alias, display: source.Status})
+		return false
+	}
+	return true
 }
 
 const optNotice = "@cw_notice" // the last event the app's window should show ({"at", "text"})
@@ -136,7 +165,7 @@ func bestAliasWithQuota(cfg Config, from string, accounts []accountUsage, out ma
 	var cands []cand
 	for _, a := range cfg.claudeAliases() {
 		acc, ok := account[a.Name]
-		if !ok || out[a.Name] || acc.External != "" || acc.Err != "" || a.Name == from {
+		if !ok || a.isCodex() || out[a.Name] || acc.outOfQuota() || acc.External != "" || acc.Err != "" || a.Name == from {
 			continue
 		}
 		c := cand{name: a.Name}

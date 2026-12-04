@@ -138,12 +138,11 @@ func appSnapshot(ws string) uiState {
 			for _, id := range v.Slots {
 				p := panes[id]
 				switch {
-				case p.slot.Kind != kindClaude:
+				case p.slot.Kind != kindClaude || p.dead:
 				case p.slot.Status == statusBusy:
 					u.Busy++
 				case p.slot.Status == statusWaiting:
 					u.Waiting++
-				case p.dead:
 				case p.slot.Status == statusSleeping:
 					u.Asleep++
 				default:
@@ -317,6 +316,26 @@ func (s *appServer) handleGet(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"content": content})
 	case "workspaces":
 		writeJSON(w, listUIWorkspaces())
+	case "session-history":
+		ws := q.Get("ws")
+		if err := validWorkspaceName(ws); err != nil {
+			writeErr(w, err)
+			return
+		}
+		a := appWS(ws)
+		a.mu.Lock()
+		list, open, err := currentSessionHistory(Tmux{WS: ws}, cfg, true)
+		a.mu.Unlock()
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		rows := make([]map[string]any, 0, len(list))
+		for _, e := range list {
+			rows = append(rows, map[string]any{"id": e.key(), "name": e.Slot.Alias, "agent": e.Agent,
+				"alias": e.Slot.ClaudeAlias, "tab": e.Tab, "dir": shortPath(e.Slot.Cwd), "at": e.At, "open": open[e.key()] != ""})
+		}
+		writeJSON(w, rows)
 	case "update":
 		writeJSON(w, map[string]string{"current": version, "latest": availableUpdate()})
 	case "usage":
@@ -328,6 +347,8 @@ func (s *appServer) handleGet(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, map[string]any{"at": h.At, "points": h.Points})
+	case "stats":
+		writeJSON(w, readSysStats())
 	case "resources":
 		ws := q.Get("ws")
 		t := Tmux{WS: ws}
@@ -456,6 +477,7 @@ type doReq struct {
 	Action       string    `json:"action"`
 	Sound        string    `json:"sound"`
 	Notification string    `json:"notification"`
+	History      string    `json:"history"`
 	All          bool      `json:"all"`
 	Volume       *int      `json:"volume"`
 	WS           string    `json:"ws"`
@@ -501,6 +523,7 @@ type doReq struct {
 		Theme                *string   `json:"theme"`
 		DefaultClaudeAlias   *string   `json:"default_claude_alias"`
 		BrowserKeys          *bool     `json:"browser_keys"`
+		AppMeter             *bool     `json:"app_meter"`
 		AppMode              *string   `json:"app_mode"`
 		AutoSwitchAlias      *bool     `json:"auto_switch_alias"`
 		AppFontSize          *int      `json:"app_font_size"`
@@ -814,6 +837,9 @@ func applyConfigPatch(q *doReq) error {
 		}
 		if c.BrowserKeys != nil {
 			cfg.BrowserKeys = c.BrowserKeys
+		}
+		if c.AppMeter != nil {
+			cfg.AppMeter = c.AppMeter
 		}
 		if c.AutoSwitchAlias != nil {
 			cfg.AutoSwitchAlias = c.AutoSwitchAlias

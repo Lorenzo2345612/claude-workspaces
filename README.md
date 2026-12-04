@@ -35,8 +35,11 @@ directory, and saves / restores the whole set with one command. Built on tmux; r
   En CLI, arrastra el borde o usa Ctrl+Alt+flechas.
 - **Resources**: memory and CPU of every session with all its processes (Alt+m → Recursos, the
   app's «Recursos»).
-- **Switch alias when out of quota** (on by default): sessions stopped by an exhausted account
-  move to an alias of an account with quota and continue.
+- **Resource meter** (app): CPU, RAM, swap and disk of the machine (the WSL VM on Windows) in
+  the top right corner, drawn like a game's on-screen display. Clicks go through it; Alt+G or
+  Ajustes → Apariencia turns it off.
+- **Switch alias when out of quota** (on by default): Claude sessions that show a limit notice
+  resume their saved conversation with an alias that has quota.
 - **Coordinator sessions**: a session that opens other sessions (or delegates work to them
   with `cw send`) becomes their coordinator. Its subtab and its tab show a purple ◆, and a panel
   at the right of its subtab lists its children with their state; click one to go to it. When a
@@ -62,6 +65,9 @@ directory, and saves / restores the whole set with one command. Built on tmux; r
   conversation's directory with the conversation resumed.
 - An empty tab offers to **resume recent conversations** of its directory, and any conversation
   can be brought in **by its ID** (full or first characters) — for sessions started outside cw.
+- **Historial de sesiones** en el menú del workspace (Alt+m en terminal). Guarda las conversaciones
+  de Claude y Codex que cw abre en ese workspace. Puedes buscar y retomarlas después de cerrar
+  la sesión o apagar el workspace. Si la sesión sigue abierta, el historial te lleva a su panel.
 - Menus, dialogs and confirmations are floating popups, and everything is clickable: buttons,
   fields, lists, cards. Right-click a tab or a session for its menu.
 - Every tab and session has a ✕ to close it, and ⏻ in the corner stops the whole workspace.
@@ -215,8 +221,8 @@ cw tool                                       # lista las herramientas y sus opc
 cw tool listar_pestanas                       # pestañas del workspace actual
 cw tool listar_vistas --pestana 2             # subpestañas (vistas) y sus sesiones
 cw tool leer_sesion --sesion beta --lineas 80
-cw tool pestana --accion nueva --titulo API --carpeta ~/api --iniciar claude --nombre backend
-cw tool sesion --accion nueva --tipo claude --nombre tests   # subpestaña hermana en tu pestaña
+cw tool pestana --accion nueva --titulo API --carpeta ~/api --iniciar codex --nombre backend
+cw tool sesion --accion nueva --tipo codex --nombre tests   # subpestaña hermana en tu pestaña
 cw send backend -- "Revisa el endpoint /login y dime qué falla"
 ```
 
@@ -291,7 +297,8 @@ abiertas deben reiniciarse para cargarlo.
 Todos los accesos para crear sesiones ofrecen **Claude** y **Codex** por separado: botones de la barra lateral, pantalla de pestaña vacía, menús, diálogos de sesión y creación de pestañas. Elige el agente y después uno de sus aliases.
 Codex se ejecuta con su CLI nativa; sus argumentos se configuran por separado con
 `codex_args` y su ejecutable con `codex_command` (por defecto `codex`). No necesita
-que Claude esté instalado. Los aliases del shell que ejecutan `codex` también se pueden importar.
+que Claude esté instalado. Al importar un alias del shell que ejecuta `codex`, cw lleva
+sus argumentos y variables de entorno al ejecutable de Codex.
 
 En el menú contextual de una sesión, **Retomar con Codex** y **Retomar con Claude**
 piden elegir el alias de destino y reemplazan el agente en la misma subpestaña, conservando
@@ -313,11 +320,15 @@ El prefijo se añade según el agente de destino: `/nombre-skill` para Claude y 
 
 La skill del proyecto debe saber recuperar el contexto del agente de origen usando ese ID;
 cw envía la instrucción y no convierte los historiales. No se copian los argumentos del
-agente de origen. Al guardar y restaurar el workspace, cada conversación se reabre con su
-propio agente (`codex resume ID` o `claude --resume ID`); el mensaje de traspaso no se repite.
+agente de origen. Al restaurar el workspace, cada conversación se reabre con su propio
+agente (`codex resume ID` o `claude --resume ID`). Mientras el traspaso está pendiente, cw
+guarda la conversación de origen y puede reintentar el traspaso si el destino aún no tiene
+conversación. Si el agente sale, su panel sigue en el workspace y permite reabrir la sesión.
 
-Codex debe admitir hooks de ciclo de vida. En su primer uso, revisa y confía en los hooks
-de cw con `/hooks` para que se registre el ID real y la actividad de la sesión.
+Codex debe admitir hooks de ciclo de vida. Si muestra **Hooks need review**, elige
+**Review hooks** para revisar los hooks de cw y autorizar el registro del ID real y la
+actividad de la sesión. También puedes revisarlos con `/hooks`. Codex conserva la decisión
+para las siguientes sesiones que usen la misma cuenta y definición de hooks.
 Si se omitió `SessionStart`, el siguiente evento de actividad también registra el ID.
 Sin hooks habilitados y autorizados, cw no puede identificar ni restaurar una conversación
 nueva de Codex. Véase la [documentación oficial de hooks](https://learn.chatgpt.com/docs/hooks).
@@ -339,6 +350,8 @@ El aviso de pregunta suena una vez al entrar en espera de respuesta. El de final
 suena cuando una sesión de Claude/Codex que estaba trabajando termina su turno;
 no se dispara por abrir, restaurar, suspender una sesión ni por un fallo de ejecución.
 Los hooks repetidos no duplican el mismo aviso. 
+Si Codex deja terminales en segundo plano, la sesión sigue como **trabajando** y el
+aviso de finalización se emite cuando termina la última.
 
 La reproducción ocurre en el equipo que ejecuta cw, también si la app está en segundo
 plano. En Windows/WSL se usa el audio nativo de Windows; en macOS, `afplay`; en Linux,

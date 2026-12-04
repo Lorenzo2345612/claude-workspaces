@@ -52,6 +52,8 @@ Si coordinas o delegas trabajo, abre las sesiones de apoyo como **subpestañas h
 misma pestaña**, no como pestañas nuevas. `sesion --accion nueva` sin `--pestana` se abre en
 la tuya. Crea una pestaña nueva solo si el usuario lo pide.
 
+Usa `--tipo codex` para abrir Codex nativo. `--tipo terminal` abre un shell.
+
 ```sh
 # Sesiones hermanas en tu pestaña (lo habitual al coordinar)
 "$CW_BIN" tool sesion --accion nueva --tipo claude --nombre bug-110
@@ -59,12 +61,15 @@ la tuya. Crea una pestaña nueva solo si el usuario lo pide.
 # En otra pestaña existente: sin --vista abre una subpestaña nueva; con --vista N la agrega a esa vista (solo la app)
 "$CW_BIN" tool sesion --accion nueva --pestana API --tipo terminal --vista 1
 # Pestaña nueva, solo si el usuario la pidió
-"$CW_BIN" tool pestana --accion nueva --titulo API --carpeta ~/api --iniciar claude --nombre backend
+"$CW_BIN" tool pestana --accion nueva --titulo API --carpeta ~/api --iniciar codex --nombre backend
 # Otras acciones
 "$CW_BIN" tool sesion --accion renombrar --sesion tests --nombre e2e
 "$CW_BIN" tool sesion --accion separar --sesion e2e      # la saca a una subpestaña propia
 "$CW_BIN" tool vista --accion disposicion --pestana API --vista 1 --disposicion columnas
 ```
+
+Si Codex muestra **Hooks need review**, avisa al usuario. Puede revisar los hooks de cw en
+esa sesión con **Review hooks**. Codex conserva su decisión para las siguientes sesiones.
 
 Cerrar pestañas, vistas o sesiones detiene lo que corre en ellas: hazlo solo si el
 usuario lo pidió.

@@ -379,7 +379,7 @@ func appSave(ws string) error {
 
 // appStartServer starts the tmux server of a workspace in app mode, with its keeper session.
 func appStartServer(t Tmux, bin string) error {
-	if err := writeFileAtomic(tmuxConfFile(t.WS), []byte(appTmuxConf())); err != nil {
+	if err := writeFileAtomic(tmuxConfFile(t.WS), []byte(appTmuxConf(t.WS, bin))); err != nil {
 		return err
 	}
 	if _, err := t.Run("new-session", "-d", "-s", appKeeper, "-x", "80", "-y", "24", bin, "_idle"); err != nil {

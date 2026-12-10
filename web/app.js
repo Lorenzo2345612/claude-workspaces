@@ -1130,7 +1130,7 @@ function dlgNewSession(tabId, mode, conv) {
       if (mode === 'codex') body.append(h('div', { class: 'hint' }, 'Autoriza los hooks de cw con /hooks para registrar y restaurar la conversación.'));
       body.append(field('Argumentos extra', args), field('Se ejecutará', preview));
     }
-    m.scrim.querySelector('header').textContent = mode === 'shell' ? 'Nueva terminal' : mode === 'resume' ? 'Retomar conversación de Claude' : mode === 'codex' ? 'Nueva sesión de Codex' : 'Nueva sesión de Claude';
+    m.scrim.querySelector('header').textContent = mode === 'shell' ? 'Nueva terminal' : mode === 'resume' ? 'Retomar conversación de Claude o Codex' : mode === 'codex' ? 'Nueva sesión de Codex' : 'Nueva sesión de Claude';
     primary.textContent = mode === 'shell' ? 'Abrir terminal' : mode === 'resume' ? 'Retomar' : 'Crear sesión';
     upd();
     if (mode === 'resume') search();

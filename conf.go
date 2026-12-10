@@ -231,6 +231,8 @@ func tmuxConf(ws, bin string, barTop, browserKeys bool) string {
 	w(`set-hook -g client-focus-in { %s }`, read)
 	// Closing a session changes its tab's counters.
 	w(`set-hook -g window-unlinked { run-shell -b "%s _labels %s || true" }`, bq, ws)
+	// Codex exits after updating itself: start it again where it was.
+	w("%s", paneDiedHook(bin, ws))
 	// Enter on a session that exited reopens it; anywhere else it is a plain Enter.
 	w(`bind -n Enter { if -F "#{pane_dead}" { run-shell "%s _respawn %s '#{pane_id}' || true" } { send-keys Enter } }`, bq, ws)
 	// Reordering: Alt+Shift+←/→ moves the current session, Alt+< / Alt+> the current tab.

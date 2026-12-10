@@ -254,18 +254,11 @@ func newSession(a map[string]any) (any, error) {
 		if len(found) == 0 {
 			return nil, errors.New("no encontré esa conversación")
 		}
-		s.SessionID, resuming = found[0].conv.ID, true
 		if dir == "" && isDir(found[0].cwd) {
 			s.Cwd = found[0].cwd
 		}
-		if cfg.claudeAlias(s.ClaudeAlias).isCodex() {
-			source := s
-			source.ClaudeAlias = found[0].conv.Alias
-			s, err = handoffSlot(source, "codex", cfg)
-			if err != nil {
-				return nil, err
-			}
-			resuming = false
+		if s, resuming, err = conversationSlot(s, found[0].conv, cfg); err != nil {
+			return nil, err
 		}
 	}
 	if err := openInTab(m.ws.Name, m.tab.session, s, resuming); err != nil {

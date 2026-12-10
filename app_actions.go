@@ -340,18 +340,11 @@ func wsAction(t Tmux, q *doReq) (map[string]any, error) {
 				if len(found) == 0 {
 					return nil, errors.New("no encontré esa conversación")
 				}
-				s.SessionID, resuming = found[0].conv.ID, true
 				if q.Dir == "" && isDir(found[0].cwd) {
 					s.Cwd = found[0].cwd // a conversation reopens where it was started
 				}
-				if cfg.claudeAlias(s.ClaudeAlias).isCodex() {
-					source := s
-					source.ClaudeAlias = found[0].conv.Alias
-					next, err := handoffSlot(source, "codex", cfg)
-					if err != nil {
-						return nil, err
-					}
-					s, resuming = next, false
+				if s, resuming, err = conversationSlot(s, found[0].conv, cfg); err != nil {
+					return nil, err
 				}
 			}
 			recordAlias(s.Alias, at.Title)

@@ -156,7 +156,7 @@ command line. Each install updates from its own package.
 ```sh
 cw                 # start screen: new workspace here, or resume one
 cw new             # new workspace in the current directory
-cw new --id ID     # new workspace around an existing Claude conversation (full ID or prefix)
+cw new --id ID     # new workspace around an existing Claude or Codex conversation (full ID or prefix)
 cw ls              # list workspaces
 cw stop NAME       # save and shut down
 cw update          # self-update to the latest release (--check only reports)
@@ -411,8 +411,14 @@ Requires Go 1.26 (or Docker). `sh packaging/build.sh 0.1.1` cross-compiles every
 ### Elegir una conversación para retomar
 
 En terminal y en la app, **Retomar conversación** abre un listado de las
-100 conversaciones de Claude más recientes de las cuentas configuradas, ordenadas
+100 conversaciones de Claude y Codex más recientes de las cuentas configuradas, ordenadas
 por última actividad. Busca por nombre, primer mensaje, carpeta o ID; puedes
 seguir pegando un ID completo o parcial. En terminal, usa las flechas para recorrer
 la lista y Enter para continuar; en la app, selecciona una fila y pulsa Retomar.
 Se conserva la carpeta original y se indica si la conversación ya está abierta.
+Una conversación de Codex (de `$CODEX_HOME/sessions`, sin ejecuciones `codex exec` ni
+subagentes) se retoma con `codex resume`; si eliges un alias del otro agente, cw la pasa
+con la skill de retomar configurada.
+
+Cuando Codex se actualiza a sí mismo termina con «Please restart Codex»; cw detecta esa
+salida y vuelve a abrir la sesión en su conversación.

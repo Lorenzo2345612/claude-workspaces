@@ -19,7 +19,7 @@ type foundConv struct {
 }
 
 // findConversations looks a session ID (or its first characters, or a transcript path) up in
-// the config dir of every claude alias. Config dirs that share one projects folder are read once.
+// the config dir of every claude alias, and in the Codex home of every Codex alias. Config dirs that share one projects folder are read once.
 func findConversations(query string, cfg Config) []foundConv {
 	aliases := cfg.claudeAliases()
 	q := strings.TrimSpace(query)
@@ -27,7 +27,11 @@ func findConversations(query string, cfg Config) []foundConv {
 		return nil
 	}
 	if strings.HasSuffix(q, ".jsonl") { // a transcript path
-		q = strings.TrimSuffix(filepath.Base(q), ".jsonl")
+		if id := codexRolloutID(q); id != "" {
+			q = id
+		} else {
+			q = strings.TrimSuffix(filepath.Base(q), ".jsonl")
+		}
 	}
 	if len(q) < 6 || strings.ContainsAny(q, "/*?[ ") {
 		return nil
@@ -60,7 +64,7 @@ func findConversations(query string, cfg Config) []foundConv {
 			out = append(out, foundConv{conv: c, cwd: transcriptCwd(m), path: m})
 		}
 	}
-	return out
+	return append(out, findCodexConversations(q, cfg, seenID)...)
 }
 
 // browseConversations lists resumable conversations across configured Claude accounts.
@@ -93,7 +97,7 @@ func transcriptCwd(path string) string {
 	return ""
 }
 
-// uiResumeByID opens an existing Claude conversation, given its ID, as a session of the current
+// uiResumeByID opens an existing Claude or Codex conversation, given its ID, as a session of the current
 // tab: for conversations started outside cw that should join a workspace.
 func uiResumeByID(ws string) error {
 	t := Tmux{WS: ws}
@@ -129,7 +133,7 @@ func uiResumeByID(ws string) error {
 func pickConversation(cfg Config, open map[string]string) (*foundConv, error) {
 	var all []foundConv
 	guesser := newAliasGuesser(cfg)
-	return pickConversationList("Busca una conversación de Claude por nombre, texto, carpeta o ID.", "Siguiente", open,
+	return pickConversationList("Busca una conversación de Claude o Codex por nombre, texto, carpeta o ID.", "Siguiente", open,
 		func() { all = scanConversations(cfg) },
 		func(query string) []foundConv { return filterConversations(all, query, guesser) })
 }

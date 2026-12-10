@@ -418,7 +418,7 @@ func mcpReadTools() []mcpTool {
 				}
 				return out, nil
 			}},
-		{Name: "conversaciones", Description: "Busca conversaciones de Claude que se pueden reanudar, por id o por texto de su título.",
+		{Name: "conversaciones", Description: "Busca conversaciones de Claude (y, por id, de Codex) que se pueden reanudar, por id o por texto de su título.",
 			InputSchema: schema(nil, map[string][2]string{"buscar": {"string", "Id o parte de él; vacío: las más recientes."}}),
 			run: func(a map[string]any) (any, error) {
 				cfg, err := loadConfig()

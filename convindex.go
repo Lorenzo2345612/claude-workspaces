@@ -22,6 +22,7 @@ type convSummary struct {
 	Title string    `json:"title,omitempty"`
 	First string    `json:"first,omitempty"`
 	Cwd   string    `json:"cwd,omitempty"`
+	Skip  bool      `json:"skip,omitempty"` // a Codex exec run or subagent: not a conversation to resume
 }
 
 // maxIndexedPrompt is how much of the first prompt the index keeps, in characters.
@@ -58,7 +59,8 @@ func saveConvIndex(idx map[string]convSummary) {
 	}
 }
 
-// scanConversations lists every resumable Claude conversation of every configured account,
+// scanConversations lists every resumable Claude conversation of every configured account, and
+// every Codex conversation of every Codex home,
 // newest first, with its summary. Only transcripts that changed since the last scan are read.
 func scanConversations(cfg Config) []foundConv {
 	type file struct {
@@ -91,6 +93,24 @@ func scanConversations(cfg Config) []foundConv {
 			files = append(files, file{path, st})
 		}
 	}
+	names := map[string]string{} // Codex conversation ID → the name Codex gave it
+	for _, home := range codexHomes(cfg) {
+		for _, path := range codexRollouts(home, "") {
+			id := codexRolloutID(path)
+			if seenID[id] {
+				continue
+			}
+			st, err := os.Stat(path)
+			if err != nil {
+				continue
+			}
+			seenID[id] = true
+			files = append(files, file{path, st})
+		}
+		for id, name := range codexThreadNames(home) {
+			names[id] = name
+		}
+	}
 
 	old := loadConvIndex()
 	idx := make(map[string]convSummary, len(files))
@@ -119,6 +139,19 @@ func scanConversations(cfg Config) []foundConv {
 					mu.Lock()
 					s := idx[f.path] // zero for a new transcript: read it from the start
 					mu.Unlock()
+					if isCodexRollout(f.path) {
+						if !s.Skip {
+							s.First, s.Cwd, s.Read, s.Skip = readCodexSummaryFrom(f.path, s.Read, s.First, s.Cwd)
+							if r := []rune(s.First); len(r) > maxIndexedPrompt {
+								s.First = string(r[:maxIndexedPrompt])
+							}
+						}
+						s.Size, s.Mod = f.st.Size(), f.st.ModTime()
+						mu.Lock()
+						idx[f.path] = s
+						mu.Unlock()
+						continue
+					}
 					title, first, read := readTranscriptSummaryFrom(f.path, s.Read, s.Title, s.First)
 					if r := []rune(first); len(r) > maxIndexedPrompt {
 						first = string(r[:maxIndexedPrompt]) // pasted prompts can be huge; the picker shows a line
@@ -150,8 +183,13 @@ func scanConversations(cfg Config) []foundConv {
 			continue // never got a real prompt
 		}
 		id := strings.TrimSuffix(filepath.Base(f.path), ".jsonl")
+		codex := isCodexRollout(f.path)
+		if codex {
+			id = codexRolloutID(f.path)
+			s.Title = names[id]
+		}
 		out = append(out, foundConv{
-			conv:   recentConv{ID: id, Title: s.Title, First: s.First, Modified: s.Mod},
+			conv:   recentConv{ID: id, Title: s.Title, First: s.First, Modified: s.Mod, Codex: codex},
 			cwd:    s.Cwd,
 			path:   f.path,
 			search: strings.ToLower(strings.Join([]string{id, s.Title, s.First, s.Cwd}, "\n")),
@@ -176,7 +214,11 @@ func filterConversations(all []foundConv, query string, g *aliasGuesser) []found
 		if q != "" && !strings.Contains(f.search, q) {
 			continue
 		}
-		f.conv.Alias = g.guess(f.conv.ID, f.path)
+		if f.conv.Codex {
+			f.conv.Alias = g.guessCodex(f.conv.ID, f.path)
+		} else {
+			f.conv.Alias = g.guess(f.conv.ID, f.path)
+		}
 		out = append(out, f)
 		if len(out) == 100 {
 			break

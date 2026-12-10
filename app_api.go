@@ -444,20 +444,18 @@ func (s *appServer) handleGet(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sl := Slot{Kind: kindClaude, Alias: q.Get("name"), Args: splitArgs(q.Get("args")), ClaudeAlias: q.Get("alias"), SessionID: q.Get("resume")}
-		if sl.SessionID != "" && cfg.claudeAlias(sl.ClaudeAlias).isCodex() {
-			found := findConversations(sl.SessionID, cfg)
-			if len(found) > 0 {
-				source := sl
-				source.ClaudeAlias = found[0].conv.Alias
-				next, err := handoffSlot(source, "codex", cfg)
+		resuming := sl.SessionID != ""
+		if resuming {
+			if found := findConversations(sl.SessionID, cfg); len(found) > 0 {
+				next, ok, err := conversationSlot(sl, found[0].conv, cfg)
 				if err != nil {
 					writeErr(w, err)
 					return
 				}
-				sl = next
+				sl, resuming = next, ok
 			}
 		}
-		writeJSON(w, map[string]string{"command": l.commandPreview(sl, sl.SessionID != "")})
+		writeJSON(w, map[string]string{"command": l.commandPreview(sl, resuming)})
 	default:
 		http.NotFound(w, r)
 	}
@@ -650,8 +648,11 @@ func (s *appServer) do(q *doReq) (map[string]any, error) {
 		if alias == "" {
 			alias = f.conv.Alias
 		}
-		seed := &Tab{Title: baseName(dir), Dir: dir, Slots: []Slot{{Kind: kindClaude, Alias: name, Cwd: dir,
-			SessionID: f.conv.ID, ClaudeAlias: alias, Status: statusIdle}}}
+		slot, _, err := conversationSlot(Slot{Kind: kindClaude, Alias: name, Cwd: dir, ClaudeAlias: alias, Status: statusIdle}, f.conv, cfg)
+		if err != nil {
+			return nil, err
+		}
+		seed := &Tab{Title: baseName(dir), Dir: dir, Slots: []Slot{slot}}
 		ws := freeWorkspaceName(dir)
 		if err := appEnsure(ws, dir, "", seed); err != nil {
 			return nil, err

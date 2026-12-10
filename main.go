@@ -21,7 +21,7 @@ Uso:
   cw                       inicio: crear un workspace en este directorio o retomar uno
   cw app                   abre la app de escritorio (ventana propia con todas las sesiones)
   cw new                   crea directamente un workspace en este directorio
-  cw new --id <ID>         crea un workspace con esa conversación de Claude (en su carpeta)
+  cw new --id <ID>         crea un workspace con esa conversación de Claude o Codex (en su carpeta)
   cw start <nombre> [dir]  entra al workspace: si corre se reconecta, si está guardado lo
                            restaura, y si no existe lo crea con una pestaña en [dir] (por defecto .)
   cw ls                    lista los workspaces guardados y los que están corriendo
@@ -74,7 +74,7 @@ func saveAfterAction(cmd string, rest []string) {
 		if len(rest) > 1 {
 			ws = rest[1]
 		}
-	case "_ctxpopup", "_barclick", "_respawn", "_join", "_splitout", "_layout", "_tabmove", "_winmove", "_title", "_life", "_reopen":
+	case "_ctxpopup", "_barclick", "_respawn", "_died", "_join", "_splitout", "_layout", "_tabmove", "_winmove", "_title", "_life", "_reopen":
 		if len(rest) > 0 {
 			ws = rest[0]
 		}
@@ -97,7 +97,7 @@ func saveNow(ws string) {
 func quietInternal(cmd string) bool {
 	switch cmd {
 	case "_ctxpopup", "_barclick", "_configmenu", "_conf", "_new", "_splitout", "_layout", "_labels",
-		"_respawn", "_tabmove", "_winmove", "_join", "_title", "_life", "_reopen":
+		"_respawn", "_died", "_tabmove", "_winmove", "_join", "_title", "_life", "_reopen":
 		return true
 	}
 	return false
@@ -211,6 +211,8 @@ func run(args []string) error {
 		return cmdUI(rest)
 	case "_respawn":
 		return cmdRespawn(rest)
+	case "_died":
+		return cmdDied(rest)
 	case "_ctxpopup":
 		return cmdCtxPopup(rest)
 	case "_updnotice":
@@ -575,7 +577,7 @@ func freeWorkspaceName(dir string) string {
 	return name
 }
 
-// cmdNewFromID creates a workspace around an existing Claude conversation: cw new --id <ID>.
+// cmdNewFromID creates a workspace around an existing Claude or Codex conversation: cw new --id <ID>.
 func cmdNewFromID(query string) error {
 	cfg, err := loadConfig()
 	if err != nil {
@@ -584,7 +586,7 @@ func cmdNewFromID(query string) error {
 	found := findConversations(query, cfg)
 	switch len(found) {
 	case 0:
-		return fmt.Errorf("no encontré ninguna conversación de Claude con el ID %q", query)
+		return fmt.Errorf("no encontré ninguna conversación de Claude o Codex con el ID %q", query)
 	case 1:
 		return startFromConversation(found[0])
 	}
@@ -608,6 +610,9 @@ func startFromConversation(f foundConv) error {
 	}
 	if name == "" {
 		name = "claude"
+		if f.conv.Codex {
+			name = "codex"
+		}
 	}
 	tab := &Tab{Title: filepath.Base(dir), Dir: dir, Slots: []Slot{{Kind: kindClaude, Alias: name, Cwd: dir,
 		SessionID: f.conv.ID, ClaudeAlias: f.conv.Alias, Status: statusIdle}}}

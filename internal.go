@@ -337,7 +337,14 @@ func newAgentDialog(ws, session string, resume *recentConv, agent string) error 
 	}
 	f.heading = heading
 	f.preview = func(name string, args []string, alias string) string {
-		return l.commandPreview(Slot{Kind: kindClaude, Alias: name, Args: args, ClaudeAlias: alias, SessionID: sid}, resuming)
+		s := Slot{Kind: kindClaude, Alias: name, Args: args, ClaudeAlias: alias, SessionID: sid}
+		r := resuming
+		if resume != nil {
+			if next, ok, err := conversationSlot(s, *resume, cfg); err == nil {
+				s, r = next, ok
+			}
+		}
+		return l.commandPreview(s, r)
 	}
 	if f.run() == actCancel {
 		return errCancelled
@@ -348,13 +355,10 @@ func newAgentDialog(ws, session string, resume *recentConv, agent string) error 
 	}
 	s := Slot{Kind: kindClaude, Alias: cleanLabel(string(f.alias)), Cwd: cwd,
 		Args: splitArgs(string(f.args)), ClaudeAlias: f.selectedAlias(), SessionID: sid}
-	if resume != nil && cfg.claudeAlias(s.ClaudeAlias).isCodex() {
-		source := Slot{Kind: kindClaude, Alias: s.Alias, Cwd: cwd, SessionID: sid, ClaudeAlias: resume.Alias}
-		next, err := handoffSlot(source, "codex", cfg)
-		if err != nil {
+	if resume != nil {
+		if s, resuming, err = conversationSlot(s, *resume, cfg); err != nil {
 			return err
 		}
-		s, resuming = next, false
 	}
 	return openInTab(ws, session, s, resuming)
 }

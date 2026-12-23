@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -82,11 +83,11 @@ func mcpLoad(ws string) (*mcpWorkspace, error) {
 	if err != nil {
 		return nil, err
 	}
-	panes := map[string]string{}
-	if rows, err := t.Lines("list-panes", "-a", "-F", "#{@cw_slot}"+sep+"#{pane_id}"); err == nil {
+	panes, background := map[string]string{}, map[string]bool{}
+	if rows, err := t.Lines("list-panes", "-a", "-F", "#{@cw_slot}"+sep+"#{pane_id}"+sep+"#{@cw_background}"); err == nil {
 		for _, r := range rows {
-			if len(r) == 2 && r[0] != "" {
-				panes[r[0]] = r[1]
+			if len(r) == 3 && r[0] != "" {
+				panes[r[0]], background[r[0]] = r[1], r[2] != ""
 			}
 		}
 	}
@@ -120,6 +121,9 @@ func mcpLoad(ws string) (*mcpWorkspace, error) {
 		for _, s := range tab.Slots {
 			ms := mcpSession{ID: s.ID, Name: s.Alias, Kind: s.Kind, Status: mcpStatus(s), Dir: s.Cwd,
 				Workspace: ws, Tab: tab.Title, TabIndex: i + 1, View: s.View + 1, Parent: s.Parent, pane: panes[s.ID]}
+			if ms.Status == "trabajando" && background[s.ID] {
+				ms.Status = "en segundo plano" // its turn ended; only background work is running
+			}
 			if s.Kind == kindClaude {
 				ms.Alias = s.ClaudeAlias
 				mt.Counts[ms.Status]++
@@ -164,6 +168,8 @@ func (w *mcpWorkspace) findTab(ref string) (*mcpTab, error) {
 	return nil, fmt.Errorf("no hay una pestaña %q en %s", ref, w.Name)
 }
 
+var errNoSession = errors.New("no encontré la sesión")
+
 // findSession resolves a session by id (or its first characters) or by name, optionally within
 // a workspace and a tab. An ambiguous name is an error that lists the candidates.
 func findSession(a map[string]any) (*mcpSession, error) {
@@ -202,7 +208,7 @@ func findSession(a map[string]any) (*mcpSession, error) {
 	}
 	switch len(found) {
 	case 0:
-		return nil, fmt.Errorf("no encontré la sesión %q", ref)
+		return nil, fmt.Errorf("%w %q", errNoSession, ref)
 	case 1:
 		if found[0].pane == "" {
 			return nil, fmt.Errorf("la sesión %q no tiene un panel abierto", ref)
@@ -344,10 +350,10 @@ func mcpReadTools() []mcpTool {
 				}
 				return out, nil
 			}},
-		{Name: "listar_sesiones", Description: "Sesiones con su estado (trabajando, pregunta, lista, suspendida), alias, carpeta, pestaña y vista. " +
+		{Name: "listar_sesiones", Description: "Sesiones con su estado (trabajando, en segundo plano: terminó su turno y dejó procesos corriendo, pregunta, lista, suspendida), alias, carpeta, pestaña y vista. " +
 			"Filtra por workspace, pestaña o estado; sin filtros lista todas las de todos los workspaces abiertos.",
 			InputSchema: schema(nil, map[string][2]string{"workspace": wsProp, "pestana": tabProp,
-				"estado": {"string", "Solo las de este estado: trabajando, pregunta, lista o suspendida."}}),
+				"estado": {"string", "Solo las de este estado: trabajando, en segundo plano, pregunta, lista o suspendida."}}),
 			run: func(a map[string]any) (any, error) {
 				wss, err := mcpWorkspaces(argStr(a, "workspace"))
 				if err != nil {

@@ -9,8 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 var stdin = bufio.NewReader(os.Stdin)
@@ -403,6 +405,14 @@ func cmdHook() error {
 	if ws == "" || validWorkspaceName(ws) != nil {
 		return nil
 	}
+	var in hookInput
+	if json.Unmarshal(data, &in) != nil {
+		return nil
+	}
+	if in.HookEventName == "Stop" {
+		// First of all, and without tmux: Claude kills a hook that takes over 5 seconds.
+		queueStop(stopJob{WS: ws, Slot: os.Getenv("CW_SLOT"), Pane: pane, At: time.Now(), Hook: in})
+	}
 	if slot := os.Getenv("CW_SLOT"); slot != "" {
 		rows, err := (Tmux{WS: ws}).Lines("list-panes", "-a", "-F", "#{pane_id}"+sep+"#{@cw_slot}")
 		if err != nil {
@@ -417,10 +427,6 @@ func cmdHook() error {
 		}
 	}
 	if pane == "" {
-		return nil
-	}
-	var in hookInput
-	if json.Unmarshal(data, &in) != nil {
 		return nil
 	}
 	status := map[string]string{
@@ -470,16 +476,20 @@ func cmdHook() error {
 	if resetWatch {
 		watch = ""
 	}
+	background := "" // the turn ended, but this many background tasks are still running
+	if in.HookEventName == "Stop" && !turnEnded {
+		background = strconv.Itoa(len(in.BackgroundTasks))
+	}
 	if turnEnded && in.SessionID != "" {
 		cfg, _ := loadConfig()
 		if cfg.claudeAlias(alias).isCodex() && codexBackgroundRunning(t, pane, pid, in.SessionID) {
 			token := newUUID()
 			if startCodexBackgroundWatch(t, pane, pid, in.SessionID, token) {
-				watch, resetWatch, status = token, true, statusBusy
+				watch, resetWatch, status, background = token, true, statusBusy, "1"
 			}
 		}
 	}
-	args := []string{"set", "-p", "-t", pane, "@cw_status", status}
+	args := []string{"set", "-p", "-t", pane, "@cw_status", status, ";", "set", "-p", "-t", pane, "@cw_background", background}
 	if resetWatch {
 		args = append(args, ";", "set", "-p", "-t", pane, "@cw_codex_watch", watch)
 	}
@@ -500,9 +510,6 @@ func cmdHook() error {
 	}
 	if idChanged || finishedTransfer {
 		saveNow(ws)
-	}
-	if turnEnded {
-		routeRepliesOnStop(t, pane, in)
 	}
 	afterHookStatus(t, pane, previous, in.HookEventName, status, data)
 	return nil

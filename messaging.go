@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,11 +11,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // Session-to-session tools, without MCP and without Claude's own messaging: every Claude session
@@ -25,10 +30,25 @@ import (
 //	                              its turn, its final answer is typed back into the sender
 //
 // The reply route lives on the target's pane (@cw_reply_to): one "workspace/slot" per sender.
-// The Stop hook of the target reads it, clears it and hands the answer to a detached delivery
-// process, because the hook has a 5-second budget and the sender may be busy or asking.
+// The Stop hook of the target only writes the turn down and starts a detached process, because the
+// hook has a 5-second budget and the sender may be busy or asking. That process saves the answer for
+// each sender, clears the route and types the answer; the answer is forgotten once it was typed.
+//
+// A turn that ends with background work still running answers each sender once per message, marked
+// as partial, and keeps the route: it may be asking for something, and that work may never end (a
+// dev server). The turns that follow only report progress, so they wait for the one that ends with
+// nothing running. @cw_reply_partial holds the senders that already got their partial answer.
+//
+// A message can arrive while a turn is ending: that turn never saw it, and the next one answers it.
+// @cw_reply_sent holds when each sender's last message was in ("workspace/slot@milliseconds"), so a
+// turn only clears the routes of messages it can have seen. In doubt the route stays: an answer too
+// many is better than one lost.
 
-const replyRouteOption = "@cw_reply_to"
+const (
+	replySentOption    = "@cw_reply_sent"
+	replyRouteOption   = "@cw_reply_to"
+	replyPartialOption = "@cw_reply_partial"
+)
 
 // callerWorkspace fills the workspace from the calling session when it runs inside cw.
 func callerWorkspace(a map[string]any) {
@@ -247,9 +267,10 @@ func cmdSend(args []string) error {
 	}
 	// The message goes as typed, with no header: who sent it lives on the target's pane.
 	body := msg
+	var undo func()
 	if reply {
 		// Armed before sending: a fast answer must not end its turn before the route exists.
-		if err := addReplyRoute(to, from); err != nil {
+		if undo, err = addReplyRoute(to, from); err != nil {
 			return err
 		}
 		// Delegating work makes the sender its coordinator, unless it already has one or the
@@ -261,11 +282,12 @@ func cmdSend(args []string) error {
 	}
 	if err := sendToSession(to, body); err != nil {
 		if reply {
-			_ = removeReplyRoute(to, from)
+			undo()
 		}
 		return err
 	}
 	if reply {
+		markSent(to, from)
 		fmt.Printf("Enviado a %s (id %s). Su respuesta llegará a esta sesión como un mensaje nuevo cuando termine; no hace falta esperarla ni leerla.\n", to.Name, to.ID)
 	} else {
 		fmt.Printf("Enviado a %s (id %s).\n", to.Name, to.ID)
@@ -275,8 +297,10 @@ func cmdSend(args []string) error {
 
 func routeKey(s *mcpSession) string { return s.Workspace + "/" + s.ID }
 
-func replyRoutes(t Tmux, pane string) []string {
-	v, err := t.Run("display", "-p", "-t", pane, "#{"+replyRouteOption+"}")
+func replyRoutes(t Tmux, pane string) []string { return paneRoutes(t, pane, replyRouteOption) }
+
+func paneRoutes(t Tmux, pane, option string) []string {
+	v, err := t.Run("display", "-p", "-t", pane, "#{"+option+"}")
 	if err != nil {
 		return nil
 	}
@@ -284,35 +308,166 @@ func replyRoutes(t Tmux, pane string) []string {
 }
 
 func setReplyRoutes(t Tmux, pane string, routes []string) error {
+	return setPaneRoutes(t, pane, replyRouteOption, routes)
+}
+
+func setPaneRoutes(t Tmux, pane, option string, routes []string) error {
 	if len(routes) == 0 {
-		_, err := t.Run("set", "-p", "-u", "-t", pane, replyRouteOption)
+		_, err := t.Run("set", "-p", "-u", "-t", pane, option)
 		return err
 	}
-	_, err := t.Run("set", "-p", "-t", pane, replyRouteOption, strings.Join(routes, " "))
+	_, err := t.Run("set", "-p", "-t", pane, option, strings.Join(routes, " "))
 	return err
 }
 
-func addReplyRoute(to, from *mcpSession) error {
-	t := Tmux{WS: to.Workspace}
-	routes := replyRoutes(t, to.pane)
-	key := routeKey(from)
-	for _, r := range routes {
-		if r == key {
-			return nil
-		}
-	}
-	return setReplyRoutes(t, to.pane, append(routes, key))
-}
-
-func removeReplyRoute(to, from *mcpSession) error {
-	t := Tmux{WS: to.Workspace}
+// without returns the routes that are not in skip.
+func without(routes []string, skip ...string) []string {
 	var keep []string
-	for _, r := range replyRoutes(t, to.pane) {
-		if r != routeKey(from) {
+	for _, r := range routes {
+		if !slices.Contains(skip, r) {
 			keep = append(keep, r)
 		}
 	}
-	return setReplyRoutes(t, to.pane, keep)
+	return keep
+}
+
+// addReplyRoute makes from wait for an answer of to. undo leaves the route as it was, for a message
+// that could not be sent: an earlier one may still be waiting for its answer.
+func addReplyRoute(to, from *mcpSession) (undo func(), err error) {
+	t := Tmux{WS: to.Workspace}
+	defer lockRoutes(t, to.pane)()
+	routes := replyRoutes(t, to.pane)
+	key := routeKey(from)
+	waiting := slices.Contains(routes, key)
+	answered := slices.Contains(paneRoutes(t, to.pane, replyPartialOption), key)
+	before := sentTimes(t, to.pane)[key]
+	undo = func() {
+		defer lockRoutes(t, to.pane)()
+		setSentTime(t, to.pane, key, before)
+		if !waiting {
+			_ = setReplyRoutes(t, to.pane, without(replyRoutes(t, to.pane), key))
+		} else if answered {
+			_ = setPaneRoutes(t, to.pane, replyPartialOption, append(without(paneRoutes(t, to.pane, replyPartialOption), key), key))
+		}
+	}
+	// A new message is owed its own answer, even if the previous one got a partial one.
+	// Until markSent, any turn that ends may have missed it. A cw send that dies expires on its own.
+	setSentTime(t, to.pane, key, time.Now().Add(sendingTime).UnixMilli())
+	if answered {
+		if err := setPaneRoutes(t, to.pane, replyPartialOption, without(paneRoutes(t, to.pane, replyPartialOption), key)); err != nil {
+			return undo, err
+		}
+	}
+	if waiting {
+		return undo, nil
+	}
+	return undo, setReplyRoutes(t, to.pane, append(routes, key))
+}
+
+const sendingTime = 2 * time.Minute // longer than any send takes
+
+// markSent notes that the message of from is in: submitted, or queued behind the current turn.
+func markSent(to, from *mcpSession) {
+	t := Tmux{WS: to.Workspace}
+	defer lockRoutes(t, to.pane)()
+	setSentTime(t, to.pane, routeKey(from), time.Now().UnixMilli())
+}
+
+func sentTimes(t Tmux, pane string) map[string]int64 {
+	times := map[string]int64{}
+	for _, r := range paneRoutes(t, pane, replySentOption) {
+		if key, at, ok := strings.Cut(r, "@"); ok {
+			times[key], _ = strconv.ParseInt(at, 10, 64)
+		}
+	}
+	return times
+}
+
+func setSentTime(t Tmux, pane, key string, at int64) {
+	times := sentTimes(t, pane)
+	if times[key] = at; at == 0 {
+		delete(times, key)
+	}
+	saveSentTimes(t, pane, times)
+}
+
+func saveSentTimes(t Tmux, pane string, times map[string]int64) {
+	var list []string
+	for key, at := range times {
+		list = append(list, key+"@"+strconv.FormatInt(at, 10))
+	}
+	sort.Strings(list)
+	_ = setPaneRoutes(t, pane, replySentOption, list)
+}
+
+// queuedSince reads in a Claude transcript the messages still queued when a turn ended, and returns
+// when the first of them arrived; zero when there was none. Task notifications are not messages. An
+// entry that outlives several turns belongs to a session that was closed with its queue.
+func queuedSince(path string, ended time.Time) time.Time {
+	if path == "" {
+		return time.Time{}
+	}
+	f, err := os.Open(expandHome(path))
+	if err != nil {
+		return time.Time{}
+	}
+	defer f.Close()
+	type message struct {
+		at    time.Time
+		text  string
+		turns int
+	}
+	var queue []message
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 64<<20)
+	for sc.Scan() {
+		stop := bytes.Contains(sc.Bytes(), []byte(`"stop_hook_summary"`))
+		if !stop && !bytes.Contains(sc.Bytes(), []byte(`"queue-operation"`)) {
+			continue
+		}
+		var e struct {
+			Type      string    `json:"type"`
+			Subtype   string    `json:"subtype"`
+			Operation string    `json:"operation"`
+			Content   string    `json:"content"`
+			Timestamp time.Time `json:"timestamp"`
+		}
+		if json.Unmarshal(sc.Bytes(), &e) != nil || e.Timestamp.After(ended) {
+			continue
+		}
+		switch {
+		case e.Type == "system" && e.Subtype == "stop_hook_summary":
+			for i := range queue {
+				queue[i].turns++
+			}
+			queue = slices.DeleteFunc(queue, func(m message) bool { return m.turns > 3 })
+		case e.Type != "queue-operation":
+		case e.Operation == "enqueue":
+			queue = append(queue, message{at: e.Timestamp, text: e.Content})
+		case e.Operation == "popAll":
+			queue = nil
+		case len(queue) > 0: // dequeue takes the first one; remove names it
+			i := max(0, slices.IndexFunc(queue, func(m message) bool { return e.Content != "" && m.text == e.Content }))
+			queue = slices.Delete(queue, i, i+1)
+		}
+	}
+	for _, m := range queue {
+		if !strings.HasPrefix(m.text, "<task-notification>") {
+			return m.at
+		}
+	}
+	return time.Time{}
+}
+
+// lockRoutes serializes the changes to a pane's routes: several senders and the delivery of an
+// answer may touch them at once. It returns the unlock.
+func lockRoutes(t Tmux, pane string) func() {
+	key := sha256.Sum256([]byte(t.WS + ":" + pane))
+	lock, err := usageLock(fmt.Sprintf("routes-%x.lock", key[:12]), false)
+	if err != nil {
+		return func() {}
+	}
+	return func() { lock.Close() }
 }
 
 // pendingReply is what the Stop hook hands to the delivery process.
@@ -322,59 +477,209 @@ type pendingReply struct {
 	FromName string   `json:"from_name"`
 	Routes   []string `json:"routes"` // workspace/slot of each sender
 	Text     string   `json:"text"`
+	// Background is how many background tasks the turn left running: the answer is partial.
+	Background int `json:"background,omitempty"`
 }
 
-// routeRepliesOnStop runs from the Stop hook of a session that ended its turn: when someone
-// waits for its answer, it clears the route and starts the delivery in the background.
-func routeRepliesOnStop(t Tmux, pane string, in hookInput) {
-	p := takeReply(t, pane, in)
-	if p == nil {
-		return
-	}
-	dir := filepath.Join(runDir(), "replies")
-	if os.MkdirAll(dir, 0o700) != nil {
-		return
-	}
-	f, err := os.CreateTemp(dir, "reply-*.json")
+// stopJob is a turn that ended, as its Stop hook saw it.
+type stopJob struct {
+	WS   string    `json:"ws"`
+	Slot string    `json:"slot"`
+	Pane string    `json:"pane"` // only for a session without a slot id
+	At   time.Time `json:"at"`
+	Hook hookInput `json:"hook"`
+}
+
+// A reply is on disk from the moment its turn ends until it was typed into whoever waits for it:
+// stop-*.json is a turn whose answer still has to be routed, reply-*.json an answer for one sender.
+// Each file has one cw _deliver, which locks it; retryReplies restarts the ones left without any.
+const (
+	stopFilePrefix  = "stop-"
+	replyFilePrefix = "reply-"
+	replyMaxAge     = 24 * time.Hour
+)
+
+func repliesDir() string { return filepath.Join(runDir(), "replies") }
+
+func writeReplyFile(prefix string, v any) (string, error) {
+	data, err := json.Marshal(v)
 	if err != nil {
-		return
+		return "", err
 	}
-	_ = json.NewEncoder(f).Encode(p)
-	f.Close()
+	if err := os.MkdirAll(repliesDir(), 0o700); err != nil {
+		return "", err
+	}
+	file := filepath.Join(repliesDir(), prefix+newUUID()+".json")
+	return file, writeFileAtomic(file, data)
+}
+
+// queueStop hands a turn that ended to a process of its own, which finds who waits for the answer.
+func queueStop(job stopJob) {
+	if file, err := writeReplyFile(stopFilePrefix, job); err == nil {
+		startDelivery(file)
+	}
+}
+
+// startDelivery runs cw _deliver on its own, outside the hook; tests replace it.
+var startDelivery = func(file string) {
 	bin, err := os.Executable()
 	if err != nil {
 		return
 	}
-	cmd := exec.Command(bin, "_deliver", f.Name())
+	cmd := exec.Command(bin, "_deliver", file)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if cmd.Start() == nil {
 		_ = cmd.Process.Release()
 	}
 }
 
+// lockReplyFile opens and locks a reply file; nil when another process has it or it is done.
+func lockReplyFile(file string) *os.File {
+	f, err := os.Open(file)
+	if err != nil {
+		return nil
+	}
+	if unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB) == nil {
+		if _, err := os.Stat(file); err == nil {
+			return f
+		}
+	}
+	f.Close()
+	return nil
+}
+
+// retryReplies runs from the periodic jobs: it restarts the deliveries whose process died, or gave
+// up after an hour, and forgets the ones that nobody could take in a day.
+func retryReplies() {
+	files, _ := filepath.Glob(filepath.Join(repliesDir(), "*.json"))
+	for _, file := range files {
+		st, err := os.Stat(file)
+		if err != nil || time.Since(st.ModTime()) < 10*time.Second {
+			continue // its own process is starting
+		}
+		f := lockReplyFile(file)
+		if f == nil {
+			continue
+		}
+		expired := time.Since(st.ModTime()) > replyMaxAge
+		if expired {
+			_ = os.Remove(file)
+		}
+		f.Close()
+		if !expired {
+			startDelivery(file)
+		}
+	}
+}
+
+// routeStop turns a finished turn into one reply file per waiting sender, and only then clears
+// the routes. An error leaves the file for retryReplies.
+func routeStop(file string, job stopJob) error {
+	t := Tmux{WS: job.WS}
+	pane := job.Pane
+	if job.Slot != "" {
+		rows, err := t.Lines("list-panes", "-a", "-F", "#{pane_id}"+sep+"#{@cw_slot}")
+		if err != nil {
+			return err
+		}
+		pane = ""
+		for _, r := range rows {
+			if len(r) == 2 && r[1] == job.Slot {
+				pane = r[0]
+			}
+		}
+	}
+	if pane != "" {
+		value, err := t.Run("display", "-p", "-t", pane, "#{@cw_transfer}")
+		if err != nil {
+			return err
+		}
+		if transfer := transferFromOption(value); transfer != nil && job.Hook.SessionID == transfer.SessionID {
+			pane = "" // the process that was replaced: whoever waits, waits for the new one
+		}
+	}
+	var replies []string
+	if pane != "" {
+		if _, err := takeReply(t, pane, job.Hook, job.At, func(p *pendingReply) error {
+			for _, r := range p.Routes {
+				one := *p
+				one.Routes = []string{r}
+				reply, err := writeReplyFile(replyFilePrefix, one)
+				if err != nil {
+					return err
+				}
+				replies = append(replies, reply)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	_ = os.Remove(file)
+	for _, r := range replies {
+		startDelivery(r)
+	}
+	return nil
+}
+
 // takeReply returns the answer to deliver and clears the pane's route, or nil when nobody waits
 // or the turn ended without saying anything (an interrupted turn keeps the route for the next).
-func takeReply(t Tmux, pane string, in hookInput) *pendingReply {
+// With background work running the route stays, and only senders without a partial answer get one.
+// save stores the answer before the route goes; when it fails, the route stays.
+func takeReply(t Tmux, pane string, in hookInput, ended time.Time, save func(*pendingReply) error) (*pendingReply, error) {
+	defer lockRoutes(t, pane)()
 	routes := replyRoutes(t, pane)
+	background := len(in.BackgroundTasks)
+	var partial []string
+	if background > 0 {
+		partial = paneRoutes(t, pane, replyPartialOption)
+		routes = without(routes, partial...)
+	}
 	if len(routes) == 0 {
-		return nil
+		return nil, nil
 	}
 	text := strings.TrimSpace(in.LastAssistantMessage)
 	if text == "" {
 		text = lastAssistantText(in.TranscriptPath)
 	}
 	if text == "" {
-		return nil
+		return nil, nil
 	}
-	_ = setReplyRoutes(t, pane, nil)
-	p := &pendingReply{FromWS: t.WS, Routes: routes, Text: text}
+	p := &pendingReply{FromWS: t.WS, Routes: routes, Text: text, Background: background}
 	if rows, err := t.Lines("display", "-p", "-t", pane, "#{@cw_slot}"+sep+"#{@cw_alias}"); err == nil && len(rows) == 1 && len(rows[0]) == 2 {
 		p.FromID, p.FromName = rows[0][0], rows[0][1]
 	}
 	if p.FromName == "" {
 		p.FromName = p.FromID
 	}
-	return p
+	if err := save(p); err != nil {
+		return nil, err
+	}
+	// Messages this turn did not see keep their route, and are owed an answer of their own.
+	seen := ended.UnixMilli()
+	if queued := queuedSince(in.TranscriptPath, ended); !queued.IsZero() {
+		seen = min(seen, queued.UnixMilli()-1)
+	}
+	times := sentTimes(t, pane)
+	var unseen []string
+	for _, r := range routes {
+		if times[r] > seen {
+			unseen = append(unseen, r)
+		}
+	}
+	if background > 0 {
+		_ = setPaneRoutes(t, pane, replyPartialOption, append(partial, without(routes, unseen...)...))
+	} else {
+		_ = setReplyRoutes(t, pane, unseen)
+		_ = setPaneRoutes(t, pane, replyPartialOption, nil)
+		for key := range times {
+			if !slices.Contains(unseen, key) {
+				delete(times, key)
+			}
+		}
+		saveSentTimes(t, pane, times)
+	}
+	return p, nil
 }
 
 // lastAssistantText reads the text of the last assistant message in a Claude transcript (JSONL).
@@ -427,17 +732,30 @@ func lastAssistantText(path string) string {
 
 const replyMaxBytes = 60 << 10
 
-// cmdDeliver types a reply into each waiting sender, retrying while a sender is asking the user
-// something or is suspended, for up to an hour.
+// cmdDeliver does the job of one reply file: it routes a turn that ended, or types a reply into its
+// sender, retrying while it is asking the user something or is suspended, for up to an hour. The
+// file goes away only when nobody is left to answer.
 func cmdDeliver(args []string) error {
 	if len(args) != 1 {
 		return errors.New("uso: cw _deliver <archivo>")
 	}
-	data, err := os.ReadFile(args[0])
+	file := args[0]
+	lock := lockReplyFile(file)
+	if lock == nil {
+		return nil
+	}
+	defer lock.Close()
+	data, err := os.ReadFile(file)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(args[0])
+	if strings.HasPrefix(filepath.Base(file), stopFilePrefix) {
+		var job stopJob
+		if err := json.Unmarshal(data, &job); err != nil {
+			return err
+		}
+		return routeStop(file, job)
+	}
 	var p pendingReply
 	if err := json.Unmarshal(data, &p); err != nil {
 		return err
@@ -446,15 +764,33 @@ func cmdDeliver(args []string) error {
 	if len(text) > replyMaxBytes {
 		text = text[:replyMaxBytes] + "\n[…respuesta recortada; usa cw tool leer_sesion para ver el resto]"
 	}
-	body := fmt.Sprintf("[Respuesta de la sesión «%s» (id %s) a tu mensaje enviado con cw send.]\n\n%s", p.FromName, p.FromID, text)
-	deliverTo(p.Routes, body, time.Hour)
-	return nil
+	body := fmt.Sprintf("[Respuesta de la sesión «%s» (id %s) a tu mensaje enviado con cw send.%s]\n\n%s", p.FromName, p.FromID, partialNote(p.Background), text)
+	if left := deliverTo(p.Routes, body, time.Hour); len(left) > 0 {
+		return fmt.Errorf("sin entregar a %s", strings.Join(left, ", "))
+	}
+	return os.Remove(file)
 }
 
+// partialNote tells the sender that more may come, and that a request in the answer is waiting now.
+func partialNote(background int) string {
+	if background == 0 {
+		return ""
+	}
+	tasks := "1 proceso"
+	if background > 1 {
+		tasks = fmt.Sprintf("%d procesos", background)
+	}
+	return " Terminó su turno con " + tasks + " en segundo plano: si te pide algo, está esperando; si no, es un avance y su respuesta final llegará cuando no quede ninguno."
+}
+
+var deliveryRetry = 5 * time.Second
+
 // deliverTo types body into each session of routes ("workspace/slot"), retrying while one is
-// asking the user something or is suspended, until the deadline. A closed session is skipped.
-func deliverTo(routes []string, body string, within time.Duration) {
+// asking the user something or is suspended, until the deadline. A closed session is skipped, once
+// it is missing several times in a row. It returns the sessions that did not get it.
+func deliverTo(routes []string, body string, within time.Duration) []string {
 	pending := routes
+	missing := map[string]int{}
 	deadline := time.Now().Add(within)
 	for len(pending) > 0 && time.Now().Before(deadline) {
 		var retry []string
@@ -465,12 +801,15 @@ func deliverTo(routes []string, body string, within time.Duration) {
 			}
 			s, err := findSession(map[string]any{"sesion": id, "workspace": ws})
 			if err != nil {
-				if (Tmux{WS: ws}).Running() {
-					continue // the session was closed: nobody to tell
+				if errors.Is(err, errNoSession) {
+					if missing[r]++; missing[r] >= 6 {
+						continue // the session was closed: nobody to tell
+					}
 				}
-				retry = append(retry, r) // its workspace is restarting
+				retry = append(retry, r) // its workspace is restarting, or tmux did not answer
 				continue
 			}
+			missing[r] = 0
 			if s.Status == "pregunta" || s.Status == "suspendida" {
 				retry = append(retry, r)
 				continue
@@ -481,9 +820,10 @@ func deliverTo(routes []string, body string, within time.Duration) {
 		}
 		pending = retry
 		if len(pending) > 0 {
-			time.Sleep(5 * time.Second)
+			time.Sleep(deliveryRetry)
 		}
 	}
+	return pending
 }
 
 func agentInstructions(bin string) string {
